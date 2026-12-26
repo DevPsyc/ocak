@@ -1,5 +1,4 @@
 //! Transformer elementwise ops and paged GQA attention on the CPU.
-use rayon::prelude::*;
 use std::cell::RefCell;
 
 pub const PAGE: usize = 16;
@@ -825,19 +824,20 @@ pub fn attention_swa_cap_vis_sinks(
     let use_avx2 = false;
 
     let grp_stride = group * head_dim;
-    // Parallelize across KV heads during long-context single-token decode (never nest inside prefill's Rayon pool).
-    if n_kv_heads >= 4 && seq_len >= 128 && rayon::current_thread_index().is_none() {
-        out[..n_heads * head_dim]
-            .par_chunks_mut(grp_stride)
-            .enumerate()
-            .for_each(|(kvh, out_grp)| {
-                let h0 = kvh * group;
-                let q_grp = &q[h0 * head_dim..(h0 + group) * head_dim];
-                attention_kv_group(
-                    q_grp, kv, layer_off, page_table, out_grp, kvh, h0, group, kv_dim, head_dim, t_start, t_last, scale, softcap, sinks,
-                    use_avx2,
-                );
-            });
+    // Parallelize across KV heads during long-context single-token decode (never nest inside an outer parallel region).
+    if n_kv_heads >= 4 && seq_len >= 128 && rayon::current_thread_index().is_none() && !crate::pool::is_busy() {
+        assert!(out.len() >= n_heads * head_dim);
+        let out_ptr = SyncMutF32(out.as_mut_ptr());
+        crate::pool::parallel_for(n_kv_heads, |kvh| {
+            let h0 = kvh * group;
+            let q_grp = &q[h0 * head_dim..(h0 + group) * head_dim];
+            // SAFETY: Each `kvh` owns a strictly disjoint `grp_stride` slice of `out`.
+            let out_grp = unsafe { std::slice::from_raw_parts_mut(out_ptr.ptr().add(h0 * head_dim), grp_stride) };
+            attention_kv_group(
+                q_grp, kv, layer_off, page_table, out_grp, kvh, h0, group, kv_dim, head_dim, t_start, t_last, scale, softcap, sinks,
+                use_avx2,
+            );
+        });
     } else {
         for kvh in 0..n_kv_heads {
             let h0 = kvh * group;
@@ -1160,42 +1160,45 @@ pub fn deltanet_step(
     #[cfg(not(target_arch = "x86_64"))]
     let use_avx2 = false;
 
-    if n_v_heads >= 8 && head_dim >= 64 && rayon::current_thread_index().is_none() {
-        state[..n_v_heads * head_dim * head_dim]
-            .par_chunks_mut(head_dim * head_dim)
-            .zip(out[..n_v_heads * head_dim].par_chunks_mut(head_dim))
-            .enumerate()
-            .for_each(|(h, (sh, oh))| {
-                let mut q_stack = [0f32; 256];
-                let mut k_stack = [0f32; 256];
-                let mut q_heap = Vec::new();
-                let mut k_heap = Vec::new();
-                let (q_norm, k_norm): (&mut [f32], &mut [f32]) = if head_dim <= 256 {
-                    (&mut q_stack[..head_dim], &mut k_stack[..head_dim])
-                } else {
-                    q_heap.resize(head_dim, 0.0);
-                    k_heap.resize(head_dim, 0.0);
-                    (&mut q_heap, &mut k_heap)
-                };
-                let kh = h % n_k_heads;
-                deltanet_head_step(
-                    &q_all[kh * head_dim..(kh + 1) * head_dim],
-                    &k_all[kh * head_dim..(kh + 1) * head_dim],
-                    &v_all[h * head_dim..(h + 1) * head_dim],
-                    alpha[h],
-                    beta[h],
-                    dt_bias[h],
-                    ssm_a[h],
-                    sh,
-                    oh,
-                    q_norm,
-                    k_norm,
-                    head_dim,
-                    q_scale,
-                    eps,
-                    use_avx2,
-                );
-            });
+    if n_v_heads >= 8 && head_dim >= 64 && rayon::current_thread_index().is_none() && !crate::pool::is_busy() {
+        assert!(state.len() >= n_v_heads * head_dim * head_dim && out.len() >= n_v_heads * head_dim);
+        let state_ptr = SyncMutF32(state.as_mut_ptr());
+        let out_ptr = SyncMutF32(out.as_mut_ptr());
+        let st_stride = head_dim * head_dim;
+        crate::pool::parallel_for(n_v_heads, |h| {
+            // SAFETY: Each head `h` owns disjoint slices in `state` and `out`.
+            let sh = unsafe { std::slice::from_raw_parts_mut(state_ptr.ptr().add(h * st_stride), st_stride) };
+            let oh = unsafe { std::slice::from_raw_parts_mut(out_ptr.ptr().add(h * head_dim), head_dim) };
+            let mut q_stack = [0f32; 256];
+            let mut k_stack = [0f32; 256];
+            let mut q_heap = Vec::new();
+            let mut k_heap = Vec::new();
+            let (q_norm, k_norm): (&mut [f32], &mut [f32]) = if head_dim <= 256 {
+                (&mut q_stack[..head_dim], &mut k_stack[..head_dim])
+            } else {
+                q_heap.resize(head_dim, 0.0);
+                k_heap.resize(head_dim, 0.0);
+                (&mut q_heap, &mut k_heap)
+            };
+            let kh = h % n_k_heads;
+            deltanet_head_step(
+                &q_all[kh * head_dim..(kh + 1) * head_dim],
+                &k_all[kh * head_dim..(kh + 1) * head_dim],
+                &v_all[h * head_dim..(h + 1) * head_dim],
+                alpha[h],
+                beta[h],
+                dt_bias[h],
+                ssm_a[h],
+                sh,
+                oh,
+                q_norm,
+                k_norm,
+                head_dim,
+                q_scale,
+                eps,
+                use_avx2,
+            );
+        });
         return;
     }
 
@@ -1284,37 +1287,38 @@ pub fn deltanet_batch(
     );
 
     // 1. Causal depthwise conv1d + SiLU over `n` tokens (channel-parallel across chunks).
+    assert!(conv_state.len() >= conv_ch * d_conv && ssm_state.len() >= n_v_heads * head_dim * head_dim);
     let mut qkv_conv = vec![0.0f32; n * conv_ch];
     let qkv_conv_ptr = SyncMutF32(qkv_conv.as_mut_ptr());
+    let conv_st_ptr = SyncMutF32(conv_state.as_mut_ptr());
     let ch_chunk = 256usize;
-    conv_state[..conv_ch * d_conv]
-        .par_chunks_mut(ch_chunk * d_conv)
-        .enumerate()
-        .for_each(|(ci, st_chunk)| {
-            let ch0 = ci * ch_chunk;
-            let ch_len = st_chunk.len() / d_conv;
-            for local in 0..ch_len {
-                let ch = ch0 + local;
-                let st = &mut st_chunk[local * d_conv..(local + 1) * d_conv];
-                let w = &conv_w[ch * k_conv..(ch + 1) * k_conv];
-                for t in 0..n {
-                    let x = qkv_raw[t * conv_ch + ch];
-                    let mut acc = 0.0f32;
-                    for d in 0..d_conv {
-                        acc += st[d] * w[d];
-                    }
-                    acc += x * w[d_conv];
-                    for d in 0..d_conv - 1 {
-                        st[d] = st[d + 1];
-                    }
-                    st[d_conv - 1] = x;
-                    // SAFETY: Each channel `ch` is owned exclusively by this task.
-                    unsafe {
-                        *qkv_conv_ptr.ptr().add(t * conv_ch + ch) = acc / (1.0 + (-acc).exp());
-                    }
+    let n_ch_chunks = conv_ch.div_ceil(ch_chunk);
+    crate::pool::parallel_for(n_ch_chunks, |ci| {
+        let ch0 = ci * ch_chunk;
+        let ch_len = (conv_ch - ch0).min(ch_chunk);
+        // SAFETY: Each chunk `ch0..ch0+ch_len` owns disjoint channel slices in `conv_state` and `qkv_conv`.
+        let st_chunk = unsafe { std::slice::from_raw_parts_mut(conv_st_ptr.ptr().add(ch0 * d_conv), ch_len * d_conv) };
+        for local in 0..ch_len {
+            let ch = ch0 + local;
+            let st = &mut st_chunk[local * d_conv..(local + 1) * d_conv];
+            let w = &conv_w[ch * k_conv..(ch + 1) * k_conv];
+            for t in 0..n {
+                let x = qkv_raw[t * conv_ch + ch];
+                let mut acc = 0.0f32;
+                for d in 0..d_conv {
+                    acc += st[d] * w[d];
+                }
+                acc += x * w[d_conv];
+                for d in 0..d_conv - 1 {
+                    st[d] = st[d + 1];
+                }
+                st[d_conv - 1] = x;
+                unsafe {
+                    *qkv_conv_ptr.ptr().add(t * conv_ch + ch) = acc / (1.0 + (-acc).exp());
                 }
             }
-        });
+        }
+    });
 
     // 2. Head-parallel DeltaNet recurrence + gated RMSNorm: each head's state stays in L2 across all `n` tokens.
     let q_scale = 1.0 / (head_dim as f32).sqrt();
@@ -1323,65 +1327,65 @@ pub fn deltanet_batch(
     #[cfg(not(target_arch = "x86_64"))]
     let use_avx2 = false;
     let out_ptr = SyncMutF32(out.as_mut_ptr());
+    let ssm_st_ptr = SyncMutF32(ssm_state.as_mut_ptr());
+    let st_stride = head_dim * head_dim;
 
-    ssm_state[..n_v_heads * head_dim * head_dim]
-        .par_chunks_mut(head_dim * head_dim)
-        .enumerate()
-        .for_each(|(h, sh)| {
-            let mut q_stack = [0f32; 256];
-            let mut k_stack = [0f32; 256];
-            let mut dn_stack = [0f32; 256];
-            let mut q_heap = Vec::new();
-            let mut k_heap = Vec::new();
-            let mut dn_heap = Vec::new();
-            let (q_norm, k_norm, dn_out): (&mut [f32], &mut [f32], &mut [f32]) = if head_dim <= 256 {
-                (&mut q_stack[..head_dim], &mut k_stack[..head_dim], &mut dn_stack[..head_dim])
-            } else {
-                q_heap.resize(head_dim, 0.0);
-                k_heap.resize(head_dim, 0.0);
-                dn_heap.resize(head_dim, 0.0);
-                (&mut q_heap, &mut k_heap, &mut dn_heap)
-            };
-            let kh = h % n_k_heads;
-            let q_off = kh * head_dim;
-            let k_off = k_total + kh * head_dim;
-            let v_off = 2 * k_total + h * head_dim;
-            let dt_b = dt_bias[h];
-            let sa = ssm_a[h];
-            for t in 0..n {
-                let tc = t * conv_ch;
-                deltanet_head_step(
-                    &qkv_conv[tc + q_off..tc + q_off + head_dim],
-                    &qkv_conv[tc + k_off..tc + k_off + head_dim],
-                    &qkv_conv[tc + v_off..tc + v_off + head_dim],
-                    alpha[t * n_v_heads + h],
-                    beta[t * n_v_heads + h],
-                    dt_b,
-                    sa,
-                    sh,
-                    dn_out,
-                    q_norm,
-                    k_norm,
-                    head_dim,
-                    q_scale,
-                    eps,
-                    use_avx2,
-                );
-                let base = t * v_dim + h * head_dim;
-                let z_h = &z[base..base + head_dim];
-                let ss: f32 = dn_out.iter().map(|v| v * v).sum::<f32>() / head_dim as f32;
-                let sc = 1.0 / (ss + eps).sqrt();
-                // SAFETY: Each head `h` writes exclusively to `out[t * v_dim + h * head_dim .. +head_dim]`.
-                unsafe {
-                    let dst = out_ptr.ptr().add(base);
-                    for d in 0..head_dim {
-                        let zv = z_h[d];
-                        let silu = zv / (1.0 + (-zv).exp());
-                        *dst.add(d) = dn_out[d] * sc * ssm_norm[d] * silu;
-                    }
+    crate::pool::parallel_for(n_v_heads, |h| {
+        // SAFETY: Each head `h` owns disjoint slices of `ssm_state` and `out[t * v_dim + h * head_dim ..]`.
+        let sh = unsafe { std::slice::from_raw_parts_mut(ssm_st_ptr.ptr().add(h * st_stride), st_stride) };
+        let mut q_stack = [0f32; 256];
+        let mut k_stack = [0f32; 256];
+        let mut dn_stack = [0f32; 256];
+        let mut q_heap = Vec::new();
+        let mut k_heap = Vec::new();
+        let mut dn_heap = Vec::new();
+        let (q_norm, k_norm, dn_out): (&mut [f32], &mut [f32], &mut [f32]) = if head_dim <= 256 {
+            (&mut q_stack[..head_dim], &mut k_stack[..head_dim], &mut dn_stack[..head_dim])
+        } else {
+            q_heap.resize(head_dim, 0.0);
+            k_heap.resize(head_dim, 0.0);
+            dn_heap.resize(head_dim, 0.0);
+            (&mut q_heap, &mut k_heap, &mut dn_heap)
+        };
+        let kh = h % n_k_heads;
+        let q_off = kh * head_dim;
+        let k_off = k_total + kh * head_dim;
+        let v_off = 2 * k_total + h * head_dim;
+        let dt_b = dt_bias[h];
+        let sa = ssm_a[h];
+        for t in 0..n {
+            let tc = t * conv_ch;
+            deltanet_head_step(
+                &qkv_conv[tc + q_off..tc + q_off + head_dim],
+                &qkv_conv[tc + k_off..tc + k_off + head_dim],
+                &qkv_conv[tc + v_off..tc + v_off + head_dim],
+                alpha[t * n_v_heads + h],
+                beta[t * n_v_heads + h],
+                dt_b,
+                sa,
+                sh,
+                dn_out,
+                q_norm,
+                k_norm,
+                head_dim,
+                q_scale,
+                eps,
+                use_avx2,
+            );
+            let base = t * v_dim + h * head_dim;
+            let z_h = &z[base..base + head_dim];
+            let ss: f32 = dn_out.iter().map(|v| v * v).sum::<f32>() / head_dim as f32;
+            let sc = 1.0 / (ss + eps).sqrt();
+            unsafe {
+                let dst = out_ptr.ptr().add(base);
+                for d in 0..head_dim {
+                    let zv = z_h[d];
+                    let silu = zv / (1.0 + (-zv).exp());
+                    *dst.add(d) = dn_out[d] * sc * ssm_norm[d] * silu;
                 }
             }
-        });
+        }
+    });
 }
 
 pub fn gated_rms_norm_heads(x: &[f32], w: &[f32], z: &[f32], out: &mut [f32], n_heads: usize, head_dim: usize, eps: f32) {

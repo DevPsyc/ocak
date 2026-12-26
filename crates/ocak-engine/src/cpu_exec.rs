@@ -1346,7 +1346,6 @@ impl CpuExec {
         canvas: bool,
         last_layer_need_row: Option<bool>,
     ) -> Vec<f32> {
-        use rayon::prelude::*;
         let e = self.cfg.n_embd;
         let n = x.len() / e;
         let c = self.cfg.clone();
@@ -1591,9 +1590,22 @@ impl CpuExec {
                         let mut attn = vec![0f32; n * q_dim];
                         let kv = &self.kv;
                         let sk = attn_sinks.as_deref();
-                        attn.par_chunks_mut(q_dim).enumerate().for_each(|(t, at)| {
+                        #[derive(Copy, Clone)]
+                        struct SyncMutF32(*mut f32);
+                        impl SyncMutF32 {
+                            #[inline(always)]
+                            fn ptr(self) -> *mut f32 {
+                                self.0
+                            }
+                        }
+                        // SAFETY: Each token `t` writes exclusively to `attn[t * q_dim..(t + 1) * q_dim]`.
+                        unsafe impl Sync for SyncMutF32 {}
+                        unsafe impl Send for SyncMutF32 {}
+                        let attn_ptr = SyncMutF32(attn.as_mut_ptr());
+                        ocak_cpu::pool::parallel_for(n, |t| {
                             // The window of every canvas row is that of the first.
                             let (pos, vis_end) = if canvas { (pos0, pos0 + n) } else { (pos0 + t, 0) };
+                            let at = unsafe { std::slice::from_raw_parts_mut(attn_ptr.ptr().add(t * q_dim), q_dim) };
                             ops::attention_swa_cap_vis_sinks(
                                 &q[t * q_dim..(t + 1) * q_dim],
                                 kv,

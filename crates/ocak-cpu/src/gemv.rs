@@ -577,9 +577,14 @@ pub fn gemv(ty: GgmlType, w: &[u8], x: &[f32], y: &mut [f32], k: usize, m: usize
                 crate::q8::rows_dot_q8(ty, &w[..m * rb], rb, a, &mut y[..m]);
             } else {
                 let chunk = if m >= 32768 { 128 } else { 32 };
-                y[..m].par_chunks_mut(chunk).enumerate().for_each(|(ci, ys)| {
+                let n_chunks = m.div_ceil(chunk);
+                let y_ptr = SyncMutF32(y.as_mut_ptr());
+                crate::pool::parallel_for(n_chunks, |ci| {
                     let r0 = ci * chunk;
-                    crate::q8::rows_dot_q8(ty, &w[r0 * rb..(r0 + ys.len()) * rb], rb, a, ys);
+                    let len = (m - r0).min(chunk);
+                    // SAFETY: Each `r0..r0+len` chunk is strictly disjoint within `y[..m]`.
+                    let dst = unsafe { std::slice::from_raw_parts_mut(y_ptr.ptr().add(r0), len) };
+                    crate::q8::rows_dot_q8(ty, &w[r0 * rb..(r0 + len) * rb], rb, a, dst);
                 });
             }
         });
@@ -634,7 +639,7 @@ pub fn gemv_multi(x: &[f32], k: usize, targets: &mut [(GgmlType, &[u8], &mut [f3
             prefix[i + 1] = prefix[i] + ms[i].div_ceil(chunk);
         }
         let total_jobs = prefix[nt];
-        (0..total_jobs).into_par_iter().for_each(|ji| {
+        crate::pool::parallel_for(total_jobs, |ji| {
             let mut ti = 0usize;
             while ti + 1 < nt && ji >= prefix[ti + 1] {
                 ti += 1;
@@ -692,14 +697,14 @@ pub fn gemm_multi(xs: &[f32], k: usize, n: usize, targets: &mut [(GgmlType, &[u8
             }
             return;
         }
-        let n_threads = rayon::current_num_threads().max(1);
+        let n_threads = crate::pool::num_threads();
         let chunk = (total_m.div_ceil(n_threads * 2).max(16) + 15) & !15;
         let mut prefix = [0usize; MAX_T + 1];
         for i in 0..nt {
             prefix[i + 1] = prefix[i] + ms[i].div_ceil(chunk);
         }
         let total_jobs = prefix[nt];
-        (0..total_jobs).into_par_iter().for_each(|ji| {
+        crate::pool::parallel_for(total_jobs, |ji| {
             let mut ti = 0usize;
             while ti + 1 < nt && ji >= prefix[ti + 1] {
                 ti += 1;
@@ -714,6 +719,12 @@ pub fn gemm_multi(xs: &[f32], k: usize, n: usize, targets: &mut [(GgmlType, &[u8
 
 #[derive(Copy, Clone)]
 struct SyncMutF32(*mut f32);
+impl SyncMutF32 {
+    #[inline(always)]
+    fn ptr(self) -> *mut f32 {
+        self.0
+    }
+}
 // SAFETY: Only used when parallel tasks write to strictly disjoint row ranges `r0..r1` within each `ys[t * m .. (t+1) * m]`.
 unsafe impl Sync for SyncMutF32 {}
 unsafe impl Send for SyncMutF32 {}
@@ -765,11 +776,11 @@ pub fn gemm(ty: GgmlType, w: &[u8], xs: &[f32], ys: &mut [f32], k: usize, m: usi
             if m <= 64 {
                 gemm_rows_dot8(ty, w, rb, batch, ys_ptr, m, 0, m);
             } else {
-                let n_threads = rayon::current_num_threads().max(1);
+                let n_threads = crate::pool::num_threads();
                 // Align chunks to 16 rows (64-byte cache line in `ys[t * m + r]`) and avoid fine-grained stealing.
                 let chunk = (m.div_ceil(n_threads * 2).max(16) + 15) & !15;
                 let n_chunks = m.div_ceil(chunk);
-                (0..n_chunks).into_par_iter().for_each(|ci| {
+                crate::pool::parallel_for(n_chunks, |ci| {
                     let r0 = ci * chunk;
                     let n_rows = (m - r0).min(chunk);
                     gemm_rows_dot8(ty, w, rb, batch, ys_ptr, m, r0, n_rows);

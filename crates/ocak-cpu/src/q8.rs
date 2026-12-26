@@ -90,7 +90,6 @@ pub struct Q8Batch {
 
 impl Q8Batch {
     pub fn quantize_from(&mut self, xs: &[f32], k: usize, n: usize, parallel: bool) {
-        use rayon::prelude::*;
         let nb = k / 32;
         let n_tiles = n.div_ceil(8);
         self.n_tokens = n;
@@ -165,17 +164,39 @@ impl Q8Batch {
         };
 
         if parallel && n_tiles >= 2 {
-            self.qs
-                .par_chunks_mut(tile_qs)
-                .zip(self.d.par_chunks_mut(tile_s))
-                .zip(self.dsum.par_chunks_mut(tile_s))
-                .zip(self.sum.par_chunks_mut(tile_s))
-                .zip(self.sum16_lo.par_chunks_mut(tile_s))
-                .zip(self.sum16_hi.par_chunks_mut(tile_s))
-                .enumerate()
-                .for_each(|(ti, (((((qs_t, d_t), dsum_t), sum_t), s16_lo_t), s16_hi_t))| {
-                    fill_tile(ti, qs_t, d_t, dsum_t, sum_t, s16_lo_t, s16_hi_t);
-                });
+            #[derive(Copy, Clone)]
+            struct SyncMut<T>(*mut T);
+            impl<T> SyncMut<T> {
+                #[inline(always)]
+                fn ptr(self) -> *mut T {
+                    self.0
+                }
+            }
+            // SAFETY: Each tile `ti` owns strictly disjoint slices `ti * tile_* .. (ti + 1) * tile_*`.
+            unsafe impl<T> Sync for SyncMut<T> {}
+            unsafe impl<T> Send for SyncMut<T> {}
+            let qs_p = SyncMut(self.qs.as_mut_ptr());
+            let d_p = SyncMut(self.d.as_mut_ptr());
+            let dsum_p = SyncMut(self.dsum.as_mut_ptr());
+            let sum_p = SyncMut(self.sum.as_mut_ptr());
+            let s16l_p = SyncMut(self.sum16_lo.as_mut_ptr());
+            let s16h_p = SyncMut(self.sum16_hi.as_mut_ptr());
+            crate::pool::parallel_for(n_tiles, |ti| {
+                let q0 = ti * tile_qs;
+                let s0 = ti * tile_s;
+                // SAFETY: Disjoint per-tile ranges inside allocated buffers of size `n_tiles * tile_*`.
+                unsafe {
+                    fill_tile(
+                        ti,
+                        std::slice::from_raw_parts_mut(qs_p.ptr().add(q0), tile_qs),
+                        std::slice::from_raw_parts_mut(d_p.ptr().add(s0), tile_s),
+                        std::slice::from_raw_parts_mut(dsum_p.ptr().add(s0), tile_s),
+                        std::slice::from_raw_parts_mut(sum_p.ptr().add(s0), tile_s),
+                        std::slice::from_raw_parts_mut(s16l_p.ptr().add(s0), tile_s),
+                        std::slice::from_raw_parts_mut(s16h_p.ptr().add(s0), tile_s),
+                    );
+                }
+            });
         } else {
             for ti in 0..n_tiles {
                 let q0 = ti * tile_qs;

@@ -216,8 +216,8 @@ unsafe fn exp_ps_avx2(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256
     let xc = _mm256_min_ps(_mm256_max_ps(x, x_lo), x_hi);
     let log2e = _mm256_set1_ps(std::f32::consts::LOG2_E);
     let k = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm256_mul_ps(xc, log2e));
-    // Cody-Waite split of ln(2) = 0.693359375 - 2.1219444e-4
-    let r = _mm256_fnmadd_ps(k, _mm256_set1_ps(0.693_359_375_f32), xc);
+    // Cody-Waite split of ln(2) = 710/1024 - 2.1219444e-4
+    let r = _mm256_fnmadd_ps(k, _mm256_set1_ps(710.0_f32 / 1024.0_f32), xc);
     let r = _mm256_fnmadd_ps(k, _mm256_set1_ps(-2.121_944_4e-4_f32), r);
     // Degree-6 Taylor/minimax polynomial on [-ln(2)/2, ln(2)/2]
     let mut p = _mm256_set1_ps(1.388_888_9e-3_f32);

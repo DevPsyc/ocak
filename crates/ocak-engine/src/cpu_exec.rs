@@ -144,6 +144,90 @@ struct CpuScratch {
     dn_norm: Vec<f32>,
 }
 
+/// Paged KV cache backing store for `CpuExec`: uses IEEE-754 F16 on x86_64 hosts with hardware F16C
+/// (halving KV memory footprint and long-context memory bandwidth) unless `OCAK_CPU_KV_F32=1`.
+enum CpuKv {
+    F16(Vec<u16>),
+    F32(Vec<f32>),
+}
+
+impl CpuKv {
+    fn new(len: usize) -> Self {
+        let force_f32 = std::env::var("OCAK_CPU_KV_F32").is_ok_and(|v| v == "1");
+        if !force_f32 && ops::kv_f16_fast_available() {
+            Self::F16(vec![0u16; len])
+        } else {
+            Self::F32(vec![0f32; len])
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::F16(v) => v.len(),
+            Self::F32(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    fn write(&mut self, k: &[f32], v: &[f32], layer_off: usize, page_table: &[u32], pos: usize, kv_dim: usize) {
+        match self {
+            Self::F16(buf) => ops::kv_write_f16(k, v, buf, layer_off, page_table, pos, kv_dim),
+            Self::F32(buf) => ops::kv_write(k, v, buf, layer_off, page_table, pos, kv_dim),
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn attention(
+        &self,
+        q: &[f32],
+        layer_off: usize,
+        page_table: &[u32],
+        out: &mut [f32],
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        pos: usize,
+        vis_end: usize,
+        sliding_window: usize,
+        softcap: f32,
+        sinks: Option<&[f32]>,
+    ) {
+        match self {
+            Self::F16(buf) => ops::attention_swa_cap_vis_sinks_f16(
+                q,
+                buf,
+                layer_off,
+                page_table,
+                out,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                pos,
+                vis_end,
+                sliding_window,
+                softcap,
+                sinks,
+            ),
+            Self::F32(buf) => ops::attention_swa_cap_vis_sinks(
+                q,
+                buf,
+                layer_off,
+                page_table,
+                out,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                pos,
+                vis_end,
+                sliding_window,
+                softcap,
+                sinks,
+            ),
+        }
+    }
+}
+
 pub struct CpuExec {
     canvas: Option<CpuCanvas>,
     g: Arc<GgufFile>,
@@ -157,7 +241,7 @@ pub struct CpuExec {
     ple_tok: Option<TensorInfo>,
     ple_model_proj: Option<TensorInfo>,
     ple_proj_norm: Vec<f32>,
-    kv: Vec<f32>,
+    kv: CpuKv,
     layer_stride: usize,
     logits: Vec<f32>,
     hidden: Vec<f32>,
@@ -512,7 +596,7 @@ impl CpuExec {
             // Logit multiplier (Muse Glimmer) folded into the final norm: the head is linear.
             out_norm: f32t(&g, &cfg.output_norm_name)?.into_iter().map(|v| v * cfg.logit_scale).collect(),
             rope_factors: cfg.rope_factor_table(&g),
-            kv: vec![0f32; layer_stride * cfg.n_kv_layers],
+            kv: CpuKv::new(layer_stride * cfg.n_kv_layers),
             layer_stride,
             logits: vec![0.0; cfg.n_vocab],
             hidden: vec![0.0; cfg.n_embd],
@@ -868,7 +952,7 @@ impl CpuExec {
                     }
                     let off = *kv_layer_idx * self.layer_stride;
                     if *writes_kv {
-                        ops::kv_write(k, v, &mut self.kv, off, page_table, pos, kv_dim);
+                        self.kv.write(k, v, off, page_table, pos, kv_dim);
                     }
                     if kv_only {
                         // The image block's keys and values of this layer are in; its attention comes in a second pass.
@@ -876,9 +960,8 @@ impl CpuExec {
                     }
                     sc.attn.resize(q_dim, 0.0);
                     let attn = &mut sc.attn[..q_dim];
-                    ops::attention_swa_cap_vis_sinks(
+                    self.kv.attention(
                         q,
-                        &self.kv,
                         off,
                         page_table,
                         attn,
@@ -1436,7 +1519,7 @@ impl CpuExec {
                                     ops::rms_norm_heads(vt, &vec![1.0; hd], n_kv, hd, c.eps);
                                 }
                                 ops::rope_ext(kt, rf, n_kv, hd, *n_rot, rope_pos, *rope_base, c.rope_mode);
-                                ops::kv_write(kt, vt, &mut self.kv, off, page_table, pos0 + t, kv_dim);
+                                self.kv.write(kt, vt, off, page_table, pos0 + t, kv_dim);
                             }
                         }
                         if !keep_last_row {
@@ -1473,9 +1556,8 @@ impl CpuExec {
                             q.iter_mut().for_each(|x| *x *= grow);
                         }
                         let mut attn = vec![0f32; q_dim];
-                        ops::attention_swa_cap_vis_sinks(
+                        self.kv.attention(
                             &q,
-                            &self.kv,
                             off,
                             page_table,
                             &mut attn,
@@ -1583,7 +1665,7 @@ impl CpuExec {
                                     ops::rms_norm_heads(vt, &vec![1.0; hd], n_kv, hd, c.eps);
                                 }
                                 ops::rope_ext(kt, rf, n_kv, hd, *n_rot, rope_pos, *rope_base, c.rope_mode);
-                                ops::kv_write(kt, vt, &mut self.kv, off, page_table, pos0 + t, kv_dim);
+                                self.kv.write(kt, vt, off, page_table, pos0 + t, kv_dim);
                             }
                         }
                         // Every key / value of the batch is in the cache; token t attends to positions <= pos0 + t.
@@ -1606,9 +1688,8 @@ impl CpuExec {
                             // The window of every canvas row is that of the first.
                             let (pos, vis_end) = if canvas { (pos0, pos0 + n) } else { (pos0 + t, 0) };
                             let at = unsafe { std::slice::from_raw_parts_mut(attn_ptr.ptr().add(t * q_dim), q_dim) };
-                            ops::attention_swa_cap_vis_sinks(
+                            kv.attention(
                                 &q[t * q_dim..(t + 1) * q_dim],
-                                kv,
                                 off,
                                 page_table,
                                 at,
@@ -2227,7 +2308,10 @@ impl Executor for CpuExec {
         if base + n > self.kv.len() || out.len() < n {
             return Err(EngineError::Backend("KV page export out of range".into()));
         }
-        out[..n].copy_from_slice(&self.kv[base..base + n]);
+        match &self.kv {
+            CpuKv::F16(buf) => ops::f16_to_f32_slice(&buf[base..base + n], &mut out[..n]),
+            CpuKv::F32(buf) => out[..n].copy_from_slice(&buf[base..base + n]),
+        }
         Ok(())
     }
 
@@ -2237,7 +2321,10 @@ impl Executor for CpuExec {
         if base + n > self.kv.len() || data.len() < n {
             return Err(EngineError::Backend("KV page import out of range".into()));
         }
-        self.kv[base..base + n].copy_from_slice(&data[..n]);
+        match &mut self.kv {
+            CpuKv::F16(buf) => ops::f32_to_f16_slice(&data[..n], &mut buf[base..base + n]),
+            CpuKv::F32(buf) => buf[base..base + n].copy_from_slice(&data[..n]),
+        }
         Ok(())
     }
 

@@ -378,6 +378,103 @@ pub fn two_stream_merge(s: &mut [f32], out: &[f32], c: &[f32; 6]) {
     }
 }
 
+/// True when hardware F16C + AVX2 + FMA are available so an F16 KV cache is faster than F32.
+#[inline]
+pub fn kv_f16_fast_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn f32_to_f16_avx2(src: *const f32, dst: *mut u16, n: usize) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let h0 = _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(_mm256_loadu_ps(src.add(i)));
+        let h1 = _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(_mm256_loadu_ps(src.add(i + 8)));
+        _mm_storeu_si128(dst.add(i) as *mut __m128i, h0);
+        _mm_storeu_si128(dst.add(i + 8) as *mut __m128i, h1);
+        i += 16;
+    }
+    while i + 8 <= n {
+        let h0 = _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(_mm256_loadu_ps(src.add(i)));
+        _mm_storeu_si128(dst.add(i) as *mut __m128i, h0);
+        i += 8;
+    }
+    while i < n {
+        *dst.add(i) = half::f16::from_f32(*src.add(i)).to_bits();
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn f16_to_f32_avx2(src: *const u16, dst: *mut f32, n: usize) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let f0 = _mm256_cvtph_ps(_mm_loadu_si128(src.add(i) as *const __m128i));
+        let f1 = _mm256_cvtph_ps(_mm_loadu_si128(src.add(i + 8) as *const __m128i));
+        _mm256_storeu_ps(dst.add(i), f0);
+        _mm256_storeu_ps(dst.add(i + 8), f1);
+        i += 16;
+    }
+    while i + 8 <= n {
+        let f0 = _mm256_cvtph_ps(_mm_loadu_si128(src.add(i) as *const __m128i));
+        _mm256_storeu_ps(dst.add(i), f0);
+        i += 8;
+    }
+    while i < n {
+        *dst.add(i) = half::f16::from_bits(*src.add(i)).to_f32();
+        i += 1;
+    }
+}
+
+/// Convert `src` f32 values into IEEE-754 f16 bits in `dst` (hardware F16C when available).
+pub fn f32_to_f16_slice(src: &[f32], dst: &mut [u16]) {
+    let n = src.len().min(dst.len());
+    #[cfg(target_arch = "x86_64")]
+    if n >= 8 && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("f16c") {
+        // SAFETY: feature-detected avx2+f16c and lengths bounded by `n`.
+        unsafe { f32_to_f16_avx2(src.as_ptr(), dst.as_mut_ptr(), n) };
+        return;
+    }
+    for (d, &s) in dst[..n].iter_mut().zip(&src[..n]) {
+        *d = half::f16::from_f32(s).to_bits();
+    }
+}
+
+/// Convert `src` IEEE-754 f16 bits into f32 values in `dst` (hardware F16C when available).
+pub fn f16_to_f32_slice(src: &[u16], dst: &mut [f32]) {
+    let n = src.len().min(dst.len());
+    #[cfg(target_arch = "x86_64")]
+    if n >= 8 && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("f16c") {
+        // SAFETY: feature-detected avx2+f16c and lengths bounded by `n`.
+        unsafe { f16_to_f32_avx2(src.as_ptr(), dst.as_mut_ptr(), n) };
+        return;
+    }
+    for (d, &s) in dst[..n].iter_mut().zip(&src[..n]) {
+        *d = half::f16::from_bits(s).to_f32();
+    }
+}
+
+/// Writes one token's K and V into the paged f16 cache slot of `pos`. `layer_off` is in f16 elements.
+pub fn kv_write_f16(k: &[f32], v: &[f32], kv: &mut [u16], layer_off: usize, page_table: &[u32], pos: usize, kv_dim: usize) {
+    let page = page_table[pos / PAGE] as usize;
+    let slot = pos % PAGE;
+    let ko = layer_off + kv_index(page, 0, slot, kv_dim);
+    let vo = layer_off + kv_index(page, 1, slot, kv_dim);
+    f32_to_f16_slice(&k[..kv_dim], &mut kv[ko..ko + kv_dim]);
+    f32_to_f16_slice(&v[..kv_dim], &mut kv[vo..vo + kv_dim]);
+}
+
 /// Writes one token's K and V into the paged cache slot of `pos`. `layer_off` is in f32 elements.
 pub fn kv_write(k: &[f32], v: &[f32], kv: &mut [f32], layer_off: usize, page_table: &[u32], pos: usize, kv_dim: usize) {
     let page = page_table[pos / PAGE] as usize;
@@ -846,6 +943,438 @@ pub fn attention_swa_cap_vis_sinks(
             attention_kv_group(
                 q_grp, kv, layer_off, page_table, out_grp, kvh, h0, group, kv_dim, head_dim, t_start, t_last, scale, softcap, sinks,
                 use_avx2,
+            );
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot_f32_f16k_avx2(q: *const f32, k: *const u16, n: usize) -> f32 {
+    use std::arch::x86_64::*;
+    let mut a0 = _mm256_setzero_ps();
+    let mut a1 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let k0 = _mm256_cvtph_ps(_mm_loadu_si128(k.add(i) as *const __m128i));
+        let k1 = _mm256_cvtph_ps(_mm_loadu_si128(k.add(i + 8) as *const __m128i));
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q.add(i)), k0, a0);
+        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(q.add(i + 8)), k1, a1);
+        i += 16;
+    }
+    if i + 8 <= n {
+        let k0 = _mm256_cvtph_ps(_mm_loadu_si128(k.add(i) as *const __m128i));
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q.add(i)), k0, a0);
+        i += 8;
+    }
+    let acc = _mm256_add_ps(a0, a1);
+    let s = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps::<1>(acc));
+    let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    let mut total = _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps::<1>(s, s)));
+    while i < n {
+        total += *q.add(i) * half::f16::from_bits(*k.add(i)).to_f32();
+        i += 1;
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot_f32_2q_f16k_avx2(q0: *const f32, q1: *const f32, k: *const u16, n: usize) -> (f32, f32) {
+    use std::arch::x86_64::*;
+    let mut a00 = _mm256_setzero_ps();
+    let mut a01 = _mm256_setzero_ps();
+    let mut a10 = _mm256_setzero_ps();
+    let mut a11 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let k0 = _mm256_cvtph_ps(_mm_loadu_si128(k.add(i) as *const __m128i));
+        let k1 = _mm256_cvtph_ps(_mm_loadu_si128(k.add(i + 8) as *const __m128i));
+        a00 = _mm256_fmadd_ps(_mm256_loadu_ps(q0.add(i)), k0, a00);
+        a01 = _mm256_fmadd_ps(_mm256_loadu_ps(q0.add(i + 8)), k1, a01);
+        a10 = _mm256_fmadd_ps(_mm256_loadu_ps(q1.add(i)), k0, a10);
+        a11 = _mm256_fmadd_ps(_mm256_loadu_ps(q1.add(i + 8)), k1, a11);
+        i += 16;
+    }
+    if i + 8 <= n {
+        let k0 = _mm256_cvtph_ps(_mm_loadu_si128(k.add(i) as *const __m128i));
+        a00 = _mm256_fmadd_ps(_mm256_loadu_ps(q0.add(i)), k0, a00);
+        a10 = _mm256_fmadd_ps(_mm256_loadu_ps(q1.add(i)), k0, a10);
+        i += 8;
+    }
+    let hsum = |v: __m256| -> f32 {
+        let s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
+        let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+        _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps::<1>(s, s)))
+    };
+    let (mut s0, mut s1) = (hsum(_mm256_add_ps(a00, a01)), hsum(_mm256_add_ps(a10, a11)));
+    while i < n {
+        let kv = half::f16::from_bits(*k.add(i)).to_f32();
+        s0 += *q0.add(i) * kv;
+        s1 += *q1.add(i) * kv;
+        i += 1;
+    }
+    (s0, s1)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot_f32_4q_f16k_avx2(q0: *const f32, q1: *const f32, q2: *const f32, q3: *const f32, k: *const u16, n: usize) -> [f32; 4] {
+    use std::arch::x86_64::*;
+    let mut a0 = _mm256_setzero_ps();
+    let mut a1 = _mm256_setzero_ps();
+    let mut a2 = _mm256_setzero_ps();
+    let mut a3 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let kv = _mm256_cvtph_ps(_mm_loadu_si128(k.add(i) as *const __m128i));
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q0.add(i)), kv, a0);
+        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(q1.add(i)), kv, a1);
+        a2 = _mm256_fmadd_ps(_mm256_loadu_ps(q2.add(i)), kv, a2);
+        a3 = _mm256_fmadd_ps(_mm256_loadu_ps(q3.add(i)), kv, a3);
+        i += 8;
+    }
+    let hsum = |v: __m256| -> f32 {
+        let s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
+        let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+        _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps::<1>(s, s)))
+    };
+    let mut res = [hsum(a0), hsum(a1), hsum(a2), hsum(a3)];
+    while i < n {
+        let kv = half::f16::from_bits(*k.add(i)).to_f32();
+        res[0] += *q0.add(i) * kv;
+        res[1] += *q1.add(i) * kv;
+        res[2] += *q2.add(i) * kv;
+        res[3] += *q3.add(i) * kv;
+        i += 1;
+    }
+    res
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn axpy_f32_f16v_avx2(dst: *mut f32, v: *const u16, w: f32, n: usize) {
+    use std::arch::x86_64::*;
+    let vw = _mm256_set1_ps(w);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let v0 = _mm256_cvtph_ps(_mm_loadu_si128(v.add(i) as *const __m128i));
+        let v1 = _mm256_cvtph_ps(_mm_loadu_si128(v.add(i + 8) as *const __m128i));
+        _mm256_storeu_ps(dst.add(i), _mm256_fmadd_ps(vw, v0, _mm256_loadu_ps(dst.add(i))));
+        _mm256_storeu_ps(dst.add(i + 8), _mm256_fmadd_ps(vw, v1, _mm256_loadu_ps(dst.add(i + 8))));
+        i += 16;
+    }
+    while i + 8 <= n {
+        let v0 = _mm256_cvtph_ps(_mm_loadu_si128(v.add(i) as *const __m128i));
+        _mm256_storeu_ps(dst.add(i), _mm256_fmadd_ps(vw, v0, _mm256_loadu_ps(dst.add(i))));
+        i += 8;
+    }
+    while i < n {
+        *dst.add(i) += w * half::f16::from_bits(*v.add(i)).to_f32();
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn axpy_f32_2q_f16v_avx2(d0: *mut f32, d1: *mut f32, v: *const u16, w0: f32, w1: f32, n: usize) {
+    use std::arch::x86_64::*;
+    let vw0 = _mm256_set1_ps(w0);
+    let vw1 = _mm256_set1_ps(w1);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let v0 = _mm256_cvtph_ps(_mm_loadu_si128(v.add(i) as *const __m128i));
+        let v1 = _mm256_cvtph_ps(_mm_loadu_si128(v.add(i + 8) as *const __m128i));
+        _mm256_storeu_ps(d0.add(i), _mm256_fmadd_ps(vw0, v0, _mm256_loadu_ps(d0.add(i))));
+        _mm256_storeu_ps(d0.add(i + 8), _mm256_fmadd_ps(vw0, v1, _mm256_loadu_ps(d0.add(i + 8))));
+        _mm256_storeu_ps(d1.add(i), _mm256_fmadd_ps(vw1, v0, _mm256_loadu_ps(d1.add(i))));
+        _mm256_storeu_ps(d1.add(i + 8), _mm256_fmadd_ps(vw1, v1, _mm256_loadu_ps(d1.add(i + 8))));
+        i += 16;
+    }
+    while i + 8 <= n {
+        let vv = _mm256_cvtph_ps(_mm_loadu_si128(v.add(i) as *const __m128i));
+        _mm256_storeu_ps(d0.add(i), _mm256_fmadd_ps(vw0, vv, _mm256_loadu_ps(d0.add(i))));
+        _mm256_storeu_ps(d1.add(i), _mm256_fmadd_ps(vw1, vv, _mm256_loadu_ps(d1.add(i))));
+        i += 8;
+    }
+    while i < n {
+        let vv = half::f16::from_bits(*v.add(i)).to_f32();
+        *d0.add(i) += w0 * vv;
+        *d1.add(i) += w1 * vv;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn axpy_f32_4q_f16v_avx2(d0: *mut f32, d1: *mut f32, d2: *mut f32, d3: *mut f32, v: *const u16, w: [f32; 4], n: usize) {
+    use std::arch::x86_64::*;
+    let vw0 = _mm256_set1_ps(w[0]);
+    let vw1 = _mm256_set1_ps(w[1]);
+    let vw2 = _mm256_set1_ps(w[2]);
+    let vw3 = _mm256_set1_ps(w[3]);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let vv = _mm256_cvtph_ps(_mm_loadu_si128(v.add(i) as *const __m128i));
+        _mm256_storeu_ps(d0.add(i), _mm256_fmadd_ps(vw0, vv, _mm256_loadu_ps(d0.add(i))));
+        _mm256_storeu_ps(d1.add(i), _mm256_fmadd_ps(vw1, vv, _mm256_loadu_ps(d1.add(i))));
+        _mm256_storeu_ps(d2.add(i), _mm256_fmadd_ps(vw2, vv, _mm256_loadu_ps(d2.add(i))));
+        _mm256_storeu_ps(d3.add(i), _mm256_fmadd_ps(vw3, vv, _mm256_loadu_ps(d3.add(i))));
+        i += 8;
+    }
+    while i < n {
+        let vv = half::f16::from_bits(*v.add(i)).to_f32();
+        *d0.add(i) += w[0] * vv;
+        *d1.add(i) += w[1] * vv;
+        *d2.add(i) += w[2] * vv;
+        *d3.add(i) += w[3] * vv;
+        i += 1;
+    }
+}
+
+/// Process one KV head against an f16 paged KV cache, sharing each loaded f16 K/V vector across
+/// all `group` query heads via hardware F16C `_mm256_cvtph_ps` (2x lower KV memory & bandwidth).
+#[allow(clippy::too_many_arguments)]
+fn attention_kv_group_f16(
+    q_grp: &[f32],
+    kv: &[u16],
+    layer_off: usize,
+    page_table: &[u32],
+    out_grp: &mut [f32],
+    kvh: usize,
+    h0: usize,
+    group: usize,
+    kv_dim: usize,
+    head_dim: usize,
+    t_start: usize,
+    t_last: usize,
+    scale: f32,
+    softcap: f32,
+    sinks: Option<&[f32]>,
+    use_f16c: bool,
+) {
+    let seq_len = t_last + 1 - t_start;
+    let p_start = t_start / PAGE;
+    let p_end = t_last / PAGE;
+    ATTN_SCORES.with(|cell| {
+        let mut scores = cell.borrow_mut();
+        scores.resize(group * seq_len, 0.0);
+        let mut mx = [f32::NEG_INFINITY; 16];
+        let mut mx_vec = if group > mx.len() {
+            vec![f32::NEG_INFINITY; group]
+        } else {
+            Vec::new()
+        };
+        let mx_sl: &mut [f32] = if group <= mx.len() { &mut mx[..group] } else { &mut mx_vec };
+
+        let mut idx = 0usize;
+        for p_idx in p_start..=p_end {
+            let page = page_table[p_idx] as usize;
+            let s0 = if p_idx == p_start { t_start % PAGE } else { 0 };
+            let s1 = if p_idx == p_end { (t_last % PAGE) + 1 } else { PAGE };
+            let mut ko = layer_off + kv_index(page, 0, s0, kv_dim) + kvh * head_dim;
+            for _ in s0..s1 {
+                let kk = &kv[ko..ko + head_dim];
+                #[cfg(target_arch = "x86_64")]
+                if use_f16c && group.is_multiple_of(4) {
+                    let qp = q_grp.as_ptr();
+                    let mut g = 0usize;
+                    while g < group {
+                        let dots = unsafe {
+                            dot_f32_4q_f16k_avx2(
+                                qp.add(g * head_dim),
+                                qp.add((g + 1) * head_dim),
+                                qp.add((g + 2) * head_dim),
+                                qp.add((g + 3) * head_dim),
+                                kk.as_ptr(),
+                                head_dim,
+                            )
+                        };
+                        for k in 0..4 {
+                            let mut s = dots[k] * scale;
+                            if softcap > 0.0 {
+                                s = softcap * (s / softcap).tanh();
+                            }
+                            scores[(g + k) * seq_len + idx] = s;
+                            mx_sl[g + k] = mx_sl[g + k].max(s);
+                        }
+                        g += 4;
+                    }
+                    ko += kv_dim;
+                    idx += 1;
+                    continue;
+                } else if use_f16c && group == 2 {
+                    let qp = q_grp.as_ptr();
+                    let (d0, d1) = unsafe { dot_f32_2q_f16k_avx2(qp, qp.add(head_dim), kk.as_ptr(), head_dim) };
+                    for (g, dot) in [(0, d0), (1, d1)] {
+                        let mut s = dot * scale;
+                        if softcap > 0.0 {
+                            s = softcap * (s / softcap).tanh();
+                        }
+                        scores[g * seq_len + idx] = s;
+                        mx_sl[g] = mx_sl[g].max(s);
+                    }
+                    ko += kv_dim;
+                    idx += 1;
+                    continue;
+                }
+                for g in 0..group {
+                    let qh = &q_grp[g * head_dim..(g + 1) * head_dim];
+                    #[cfg(target_arch = "x86_64")]
+                    let dot = if use_f16c {
+                        unsafe { dot_f32_f16k_avx2(qh.as_ptr(), kk.as_ptr(), head_dim) }
+                    } else {
+                        qh.iter().zip(kk).map(|(&a, &b)| a * half::f16::from_bits(b).to_f32()).sum()
+                    };
+                    #[cfg(not(target_arch = "x86_64"))]
+                    let dot: f32 = qh.iter().zip(kk).map(|(&a, &b)| a * half::f16::from_bits(b).to_f32()).sum();
+                    let mut s = dot * scale;
+                    if softcap > 0.0 {
+                        s = softcap * (s / softcap).tanh();
+                    }
+                    scores[g * seq_len + idx] = s;
+                    mx_sl[g] = mx_sl[g].max(s);
+                }
+                ko += kv_dim;
+                idx += 1;
+            }
+        }
+
+        for g in 0..group {
+            let mut m = mx_sl[g];
+            if let Some(sk) = sinks {
+                m = m.max(sk[h0 + g]);
+            }
+            let row = &mut scores[g * seq_len..(g + 1) * seq_len];
+            let mut sum = 0f32;
+            for s in row.iter_mut() {
+                *s = (*s - m).exp();
+                sum += *s;
+            }
+            if let Some(sk) = sinks {
+                sum += (sk[h0 + g] - m).exp();
+            }
+            let inv_sum = 1.0 / sum;
+            for s in row.iter_mut() {
+                *s *= inv_sum;
+            }
+        }
+
+        out_grp.fill(0.0);
+        let mut idx = 0usize;
+        for p_idx in p_start..=p_end {
+            let page = page_table[p_idx] as usize;
+            let s0 = if p_idx == p_start { t_start % PAGE } else { 0 };
+            let s1 = if p_idx == p_end { (t_last % PAGE) + 1 } else { PAGE };
+            let mut vo = layer_off + kv_index(page, 1, s0, kv_dim) + kvh * head_dim;
+            for _ in s0..s1 {
+                let vv = &kv[vo..vo + head_dim];
+                #[cfg(target_arch = "x86_64")]
+                if use_f16c && group.is_multiple_of(4) {
+                    let op = out_grp.as_mut_ptr();
+                    let mut g = 0usize;
+                    while g < group {
+                        let ws = [
+                            scores[g * seq_len + idx],
+                            scores[(g + 1) * seq_len + idx],
+                            scores[(g + 2) * seq_len + idx],
+                            scores[(g + 3) * seq_len + idx],
+                        ];
+                        unsafe {
+                            axpy_f32_4q_f16v_avx2(
+                                op.add(g * head_dim),
+                                op.add((g + 1) * head_dim),
+                                op.add((g + 2) * head_dim),
+                                op.add((g + 3) * head_dim),
+                                vv.as_ptr(),
+                                ws,
+                                head_dim,
+                            );
+                        }
+                        g += 4;
+                    }
+                    vo += kv_dim;
+                    idx += 1;
+                    continue;
+                } else if use_f16c && group == 2 {
+                    let op = out_grp.as_mut_ptr();
+                    unsafe {
+                        axpy_f32_2q_f16v_avx2(op, op.add(head_dim), vv.as_ptr(), scores[idx], scores[seq_len + idx], head_dim);
+                    }
+                    vo += kv_dim;
+                    idx += 1;
+                    continue;
+                }
+                for g in 0..group {
+                    let oh = &mut out_grp[g * head_dim..(g + 1) * head_dim];
+                    let w = scores[g * seq_len + idx];
+                    #[cfg(target_arch = "x86_64")]
+                    if use_f16c {
+                        unsafe { axpy_f32_f16v_avx2(oh.as_mut_ptr(), vv.as_ptr(), w, head_dim) };
+                        continue;
+                    }
+                    for (o, &b) in oh.iter_mut().zip(vv) {
+                        *o += w * half::f16::from_bits(b).to_f32();
+                    }
+                }
+                vo += kv_dim;
+                idx += 1;
+            }
+        }
+    });
+}
+
+/// Paged GQA attention against an f16 KV cache (hardware F16C `_mm256_cvtph_ps` on x86_64).
+#[allow(clippy::too_many_arguments)]
+pub fn attention_swa_cap_vis_sinks_f16(
+    q: &[f32],
+    kv: &[u16],
+    layer_off: usize,
+    page_table: &[u32],
+    out: &mut [f32],
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    pos: usize,
+    vis_end: usize,
+    sliding_window: usize,
+    softcap: f32,
+    sinks: Option<&[f32]>,
+) {
+    let kv_dim = n_kv_heads * head_dim;
+    let group = n_heads / n_kv_heads;
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let t_start = if sliding_window > 0 && pos >= sliding_window {
+        pos + 1 - sliding_window
+    } else {
+        0
+    };
+    let t_last = pos.max(vis_end.saturating_sub(1));
+    let seq_len = t_last + 1 - t_start;
+    let use_f16c = kv_f16_fast_available();
+
+    let grp_stride = group * head_dim;
+    if n_kv_heads >= 4 && seq_len >= 128 && rayon::current_thread_index().is_none() && !crate::pool::is_busy() {
+        assert!(out.len() >= n_heads * head_dim);
+        let out_ptr = SyncMutF32(out.as_mut_ptr());
+        crate::pool::parallel_for(n_kv_heads, |kvh| {
+            let h0 = kvh * group;
+            let q_grp = &q[h0 * head_dim..(h0 + group) * head_dim];
+            // SAFETY: Each `kvh` owns a strictly disjoint `grp_stride` slice of `out`.
+            let out_grp = unsafe { std::slice::from_raw_parts_mut(out_ptr.ptr().add(h0 * head_dim), grp_stride) };
+            attention_kv_group_f16(
+                q_grp, kv, layer_off, page_table, out_grp, kvh, h0, group, kv_dim, head_dim, t_start, t_last, scale, softcap, sinks,
+                use_f16c,
+            );
+        });
+    } else {
+        for kvh in 0..n_kv_heads {
+            let h0 = kvh * group;
+            let q_grp = &q[h0 * head_dim..(h0 + group) * head_dim];
+            let out_grp = &mut out[h0 * head_dim..(h0 + group) * head_dim];
+            attention_kv_group_f16(
+                q_grp, kv, layer_off, page_table, out_grp, kvh, h0, group, kv_dim, head_dim, t_start, t_last, scale, softcap, sinks,
+                use_f16c,
             );
         }
     }
@@ -1643,5 +2172,71 @@ mod tests {
         }
         let ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
         println!("cpu attention (32q/8kv, hd=128, pos=1023): {ms:.3} ms/call");
+    }
+
+    #[test]
+    fn attention_f16_kv_matches_f32_reference() {
+        for &(nh, nkv, hd, pos) in &[
+            (16usize, 8usize, 128usize, 45usize),
+            (32, 8, 128, 37),
+            (16, 2, 64, 51),
+            (4, 4, 24, 19),
+        ] {
+            let kv_dim = nkv * hd;
+            let n_pages = (pos + 1).div_ceil(PAGE);
+            let pt: Vec<u32> = (0..n_pages as u32).rev().collect();
+            let mut kv_f32 = vec![0.0f32; n_pages * 2 * PAGE * kv_dim];
+            let mut kv_f16 = vec![0u16; n_pages * 2 * PAGE * kv_dim];
+            for t in 0..=pos {
+                let k: Vec<f32> = (0..kv_dim).map(|i| (((t * 131 + i * 37) % 101) as f32 - 50.0) * 0.03).collect();
+                let v: Vec<f32> = (0..kv_dim).map(|i| (((t * 97 + i * 53) % 103) as f32 - 51.0) * 0.03).collect();
+                kv_write(&k, &v, &mut kv_f32, 0, &pt, t, kv_dim);
+                kv_write_f16(&k, &v, &mut kv_f16, 0, &pt, t, kv_dim);
+            }
+            let q: Vec<f32> = (0..nh * hd).map(|i| ((i * 29 % 89) as f32 - 44.0) * 0.04).collect();
+            let sinks: Vec<f32> = (0..nh).map(|h| (h as f32) * 0.1 - 0.5).collect();
+            let mut want = vec![0.0f32; nh * hd];
+            let mut got = vec![0.0f32; nh * hd];
+            attention_swa_cap_vis_sinks(&q, &kv_f32, 0, &pt, &mut want, nh, nkv, hd, pos, 0, 25, 30.0, Some(&sinks));
+            attention_swa_cap_vis_sinks_f16(&q, &kv_f16, 0, &pt, &mut got, nh, nkv, hd, pos, 0, 25, 30.0, Some(&sinks));
+            let mut max_err = 0.0f32;
+            for (&a, &b) in want.iter().zip(&got) {
+                max_err = max_err.max((a - b).abs());
+            }
+            assert!(max_err < 2e-3, "f16 kv attn mismatch ({nh}q/{nkv}kv hd={hd}): max_err={max_err}");
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn attention_cpu_f16_bench() {
+        let (nh, nkv, hd, pos) = (32usize, 8usize, 128usize, 1023usize);
+        let kv_dim = nkv * hd;
+        let n_pages = (pos + 1).div_ceil(PAGE);
+        let kv_f32: Vec<f32> = (0..n_pages * 2 * PAGE * kv_dim)
+            .map(|i| ((i.wrapping_mul(2654435761) >> 20) as f32 - 2048.0) * 1e-4)
+            .collect();
+        let mut kv_f16 = vec![0u16; kv_f32.len()];
+        f32_to_f16_slice(&kv_f32, &mut kv_f16);
+        let pt: Vec<u32> = (0..n_pages as u32).collect();
+        let q: Vec<f32> = (0..nh * hd).map(|i| ((i % 29) as f32 - 14.0) * 0.05).collect();
+        let mut out = vec![0.0f32; nh * hd];
+        let iters = 200;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            attention_swa_cap_vis_sinks(&q, &kv_f32, 0, &pt, &mut out, nh, nkv, hd, pos, 0, 0, 0.0, None);
+            std::hint::black_box(&out);
+        }
+        let ms32 = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            attention_swa_cap_vis_sinks_f16(&q, &kv_f16, 0, &pt, &mut out, nh, nkv, hd, pos, 0, 0, 0.0, None);
+            std::hint::black_box(&out);
+        }
+        let ms16 = t1.elapsed().as_secs_f64() * 1e3 / iters as f64;
+        println!(
+            "cpu attention (32q/8kv, hd=128, pos=1023): f32={ms32:.3} ms/call, f16={ms16:.3} ms/call ({:.2}x)",
+            ms32 / ms16
+        );
     }
 }

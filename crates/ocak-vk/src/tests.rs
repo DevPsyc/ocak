@@ -262,8 +262,34 @@ fn vk_elementwise_rope_embed_and_paged_attention() {
         }
     }
 
-    // embed check across quantized / BF16 formats
-    for wt in [WType::Q4K, WType::Q5_1, WType::IQ4NL, WType::IQ4XS, WType::BF16] {
+    // embed check across all quantized / float formats
+    for wt in [
+        WType::F32,
+        WType::F16,
+        WType::BF16,
+        WType::Q8_0,
+        WType::Q4_0,
+        WType::Q5_0,
+        WType::Q5_1,
+        WType::Q2K,
+        WType::Q3K,
+        WType::Q4K,
+        WType::Q5K,
+        WType::Q6K,
+        WType::IQ2XXS,
+        WType::IQ2XS,
+        WType::IQ2S,
+        WType::IQ3XXS,
+        WType::IQ3S,
+        WType::IQ1S,
+        WType::IQ1M,
+        WType::IQ4NL,
+        WType::IQ4XS,
+        WType::MXFP4,
+        WType::NVFP4,
+        WType::PTQ1_0,
+        WType::Q2_0,
+    ] {
         let w = rand_weights(wt, 512, 5, &mut rng);
         let bw = c.create_device_buffer(w.len() as u64).unwrap();
         let bo = c.create_device_buffer(512 * 4).unwrap();

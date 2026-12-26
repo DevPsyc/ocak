@@ -655,10 +655,6 @@ impl CpuExec {
         let (gd, ud, dd) = (self.g.tensor_data(&l.gate), self.g.tensor_data(&l.up), self.g.tensor_data(&l.down));
         let slice = |ti: &TensorInfo| ti.row_bytes() * ti.ne[1] as usize;
         let (gs, us, ds) = (slice(&l.gate), slice(&l.up), slice(&l.down));
-        let mut g = vec![0f32; m.n_ff_exp];
-        let mut u = vec![0f32; m.n_ff_exp];
-        let mut a = vec![0f32; m.n_ff_exp];
-        let mut d = vec![0f32; self.cfg.n_embd];
         let hd = self.cfg.hadamard.as_ref();
         let (rg, ru, rd) = (
             hd.is_some_and(|h| h.needs_forward(&l.gate.name)),
@@ -672,16 +668,69 @@ impl CpuExec {
         if ru {
             rotate_input(hd, &l.up, &mut xu);
         }
-        for (&e, &w) in sel.iter().zip(&weights) {
-            gemv(l.gate.ty, &gd[e * gs..(e + 1) * gs], &xg, &mut g, l.gate.n_cols(), m.n_ff_exp);
-            gemv(l.up.ty, &ud[e * us..(e + 1) * us], &xu, &mut u, l.up.n_cols(), m.n_ff_exp);
+        let k_g = l.gate.n_cols();
+        let k_u = l.up.n_cols();
+        let k_d = l.down.n_cols();
+        let rb_g = l.gate.row_bytes();
+        let rb_u = l.up.row_bytes();
+        let act_g = if ocak_cpu::q8::enabled() && ocak_cpu::q8::supported(l.gate.ty) && k_g.is_multiple_of(32) {
+            let mut q = ocak_cpu::q8::Q8Act::default();
+            q.quantize(&xg[..k_g]);
+            Some(q)
+        } else {
+            None
+        };
+        let act_u = if !rg && !ru && k_u == k_g && ocak_cpu::q8::supported(l.up.ty) && act_g.is_some() {
+            None
+        } else if ocak_cpu::q8::enabled() && ocak_cpu::q8::supported(l.up.ty) && k_u.is_multiple_of(32) {
+            let mut q = ocak_cpu::q8::Q8Act::default();
+            q.quantize(&xu[..k_u]);
+            Some(q)
+        } else {
+            None
+        };
+        let up_act = if !rg && !ru && k_u == k_g && ocak_cpu::q8::supported(l.up.ty) {
+            act_g.as_ref()
+        } else {
+            act_u.as_ref()
+        };
+        let ne = self.cfg.n_embd;
+        let swiglu_oai = self.cfg.spec().swiglu_oai;
+        let mut parts = vec![0.0f32; sel.len() * ne];
+        #[derive(Copy, Clone)]
+        struct SyncMutF32(*mut f32);
+        impl SyncMutF32 {
+            #[inline(always)]
+            fn ptr(self) -> *mut f32 {
+                self.0
+            }
+        }
+        // SAFETY: Each expert slot `ei` owns strictly disjoint slice `parts[ei * ne..(ei + 1) * ne]`.
+        unsafe impl Sync for SyncMutF32 {}
+        unsafe impl Send for SyncMutF32 {}
+        let parts_ptr = SyncMutF32(parts.as_mut_ptr());
+        ocak_cpu::pool::parallel_for(sel.len(), |ei| {
+            let e = sel[ei];
+            let mut g = vec![0f32; m.n_ff_exp];
+            let mut u = vec![0f32; m.n_ff_exp];
+            let mut a = vec![0f32; m.n_ff_exp];
+            if let Some(aq) = act_g.as_ref() {
+                ocak_cpu::q8::rows_dot_q8(l.gate.ty, &gd[e * gs..(e + 1) * gs], rb_g, aq, &mut g);
+            } else {
+                ocak_cpu::gemv::gemv_serial(l.gate.ty, &gd[e * gs..(e + 1) * gs], &xg, &mut g, k_g, m.n_ff_exp);
+            }
+            if let Some(aq) = up_act {
+                ocak_cpu::q8::rows_dot_q8(l.up.ty, &ud[e * us..(e + 1) * us], rb_u, aq, &mut u);
+            } else {
+                ocak_cpu::gemv::gemv_serial(l.up.ty, &ud[e * us..(e + 1) * us], &xu, &mut u, k_u, m.n_ff_exp);
+            }
             if let Some(gb) = &l.gate_exps_b {
                 ops::add(&mut g, &gb[e * m.n_ff_exp..(e + 1) * m.n_ff_exp]);
             }
             if let Some(ub) = &l.up_exps_b {
                 ops::add(&mut u, &ub[e * m.n_ff_exp..(e + 1) * m.n_ff_exp]);
             }
-            if self.cfg.spec().swiglu_oai {
+            if swiglu_oai {
                 ops::swiglu_oai(&g, &u, &mut a, 1.702, 7.0);
             } else {
                 ops::swiglu(&g, &u, &mut a);
@@ -689,13 +738,15 @@ impl CpuExec {
             if rd {
                 rotate_input(hd, &l.down, &mut a);
             }
-            gemv(l.down.ty, &dd[e * ds..(e + 1) * ds], &a, &mut d, l.down.n_cols(), self.cfg.n_embd);
+            // SAFETY: Disjoint per-expert output slice `ei * ne .. (ei + 1) * ne`.
+            let d = unsafe { std::slice::from_raw_parts_mut(parts_ptr.ptr().add(ei * ne), ne) };
+            ocak_cpu::gemv::gemv_serial(l.down.ty, &dd[e * ds..(e + 1) * ds], &a, d, k_d, ne);
             if let Some(db) = &l.down_exps_b {
-                ops::add(&mut d, &db[e * self.cfg.n_embd..(e + 1) * self.cfg.n_embd]);
+                ops::add(d, &db[e * ne..(e + 1) * ne]);
             }
-            for (o, v) in out.iter_mut().zip(&d) {
-                *o += w * v;
-            }
+        });
+        for (ei, &w) in weights.iter().enumerate() {
+            ops::axpy_f32(out, &parts[ei * ne..(ei + 1) * ne], w);
         }
         if let Some([sg, su, sd]) = &l.shexp {
             let ff_sh = sg.n_rows();
@@ -703,16 +754,13 @@ impl CpuExec {
             let mut u_sh = vec![0f32; ff_sh];
             let mut a_sh = vec![0f32; ff_sh];
             let mut d_sh = vec![0f32; self.cfg.n_embd];
-            self.mv(sg, xn, &mut g_sh);
-            self.mv(su, xn, &mut u_sh);
+            mvh_multi(&self.g, hd, xn, &mut [(sg, &mut g_sh), (su, &mut u_sh)]);
             ops::swiglu(&g_sh, &u_sh, &mut a_sh);
             self.mv(sd, &a_sh, &mut d_sh);
             if let Some(gw) = &l.shexp_gate_inp {
-                let dot: f32 = gw.iter().zip(xn).map(|(a, b)| a * b).sum();
+                let dot = ops::dot_f32(gw, xn);
                 let s = 1.0 / (1.0 + (-dot).exp());
-                for (o, v) in out.iter_mut().zip(&d_sh) {
-                    *o += s * v;
-                }
+                ops::axpy_f32(out, &d_sh, s);
             } else {
                 ops::add(out, &d_sh);
             }

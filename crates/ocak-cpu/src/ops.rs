@@ -204,8 +204,143 @@ pub fn geglu_erf(gate: &[f32], up: &[f32], out: &mut [f32]) {
     }
 }
 
+/// Fast AVX2+FMA `exp(x)` on 8 f32 lanes (Cody-Waite range reduction + degree-6 polynomial;
+/// max relative error < 5e-7, flushes x < -87.33654 to 0.0 and clamps x > 88.37626).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn exp_ps_avx2(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    let x_hi = _mm256_set1_ps(88.376_26_f32);
+    let x_lo = _mm256_set1_ps(-87.336_54_f32);
+    let xc = _mm256_min_ps(_mm256_max_ps(x, x_lo), x_hi);
+    let log2e = _mm256_set1_ps(std::f32::consts::LOG2_E);
+    let k = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm256_mul_ps(xc, log2e));
+    // Cody-Waite split of ln(2) = 0.693359375 - 2.1219444e-4
+    let r = _mm256_fnmadd_ps(k, _mm256_set1_ps(0.693_359_375_f32), xc);
+    let r = _mm256_fnmadd_ps(k, _mm256_set1_ps(-2.121_944_4e-4_f32), r);
+    // Degree-6 Taylor/minimax polynomial on [-ln(2)/2, ln(2)/2]
+    let mut p = _mm256_set1_ps(1.388_888_9e-3_f32);
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(8.333_334e-3_f32));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.166_666_8e-2_f32));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.666_666_7e-1_f32));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.5_f32));
+    let r2 = _mm256_mul_ps(r, r);
+    p = _mm256_fmadd_ps(p, r2, _mm256_add_ps(r, _mm256_set1_ps(1.0_f32)));
+    let ki = _mm256_cvtps_epi32(k);
+    let pow2k = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_add_epi32(ki, _mm256_set1_epi32(127))));
+    let res = _mm256_mul_ps(p, pow2k);
+    let mask = _mm256_cmp_ps::<_CMP_GE_OQ>(x, x_lo);
+    _mm256_and_ps(res, mask)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn swiglu_avx2(gate: *const f32, up: *const f32, out: *mut f32, n: usize) {
+    use std::arch::x86_64::*;
+    let one = _mm256_set1_ps(1.0);
+    let neg0 = _mm256_set1_ps(-0.0);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let g = _mm256_loadu_ps(gate.add(i));
+        let u = _mm256_loadu_ps(up.add(i));
+        let e = exp_ps_avx2(_mm256_xor_ps(g, neg0));
+        let silu = _mm256_div_ps(g, _mm256_add_ps(one, e));
+        _mm256_storeu_ps(out.add(i), _mm256_mul_ps(silu, u));
+        i += 8;
+    }
+    while i < n {
+        let g = *gate.add(i);
+        *out.add(i) = g / (1.0 + (-g).exp()) * *up.add(i);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn softmax_exp_sum_avx2(row: &mut [f32], max_val: f32) -> f32 {
+    use std::arch::x86_64::*;
+    let n = row.len();
+    let p = row.as_mut_ptr();
+    let vm = _mm256_set1_ps(max_val);
+    let mut acc = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let e = exp_ps_avx2(_mm256_sub_ps(_mm256_loadu_ps(p.add(i)), vm));
+        _mm256_storeu_ps(p.add(i), e);
+        acc = _mm256_add_ps(acc, e);
+        i += 8;
+    }
+    let s = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps::<1>(acc));
+    let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    let mut sum = _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps::<1>(s, s)));
+    while i < n {
+        let e = (*p.add(i) - max_val).exp();
+        *p.add(i) = e;
+        sum += e;
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scale_slice_avx2(row: &mut [f32], scale: f32) {
+    use std::arch::x86_64::*;
+    let n = row.len();
+    let p = row.as_mut_ptr();
+    let vs = _mm256_set1_ps(scale);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        _mm256_storeu_ps(p.add(i), _mm256_mul_ps(_mm256_loadu_ps(p.add(i)), vs));
+        _mm256_storeu_ps(p.add(i + 8), _mm256_mul_ps(_mm256_loadu_ps(p.add(i + 8)), vs));
+        i += 16;
+    }
+    while i + 8 <= n {
+        _mm256_storeu_ps(p.add(i), _mm256_mul_ps(_mm256_loadu_ps(p.add(i)), vs));
+        i += 8;
+    }
+    while i < n {
+        *p.add(i) *= scale;
+        i += 1;
+    }
+}
+
+#[inline]
+fn softmax_row_inplace(row: &mut [f32], max_val: f32, sink: Option<f32>, use_avx2: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 && row.len() >= 16 {
+        let mut sum = unsafe { softmax_exp_sum_avx2(row, max_val) };
+        if let Some(sk) = sink {
+            sum += (sk - max_val).exp();
+        }
+        unsafe { scale_slice_avx2(row, 1.0 / sum) };
+        return;
+    }
+    let _ = use_avx2;
+    let mut sum = 0f32;
+    for s in row.iter_mut() {
+        *s = (*s - max_val).exp();
+        sum += *s;
+    }
+    if let Some(sk) = sink {
+        sum += (sk - max_val).exp();
+    }
+    let inv_sum = 1.0 / sum;
+    for s in row.iter_mut() {
+        *s *= inv_sum;
+    }
+}
+
 pub fn swiglu(gate: &[f32], up: &[f32], out: &mut [f32]) {
-    for ((o, &g), &u) in out.iter_mut().zip(gate).zip(up) {
+    let n = out.len().min(gate.len()).min(up.len());
+    #[cfg(target_arch = "x86_64")]
+    if n >= 16 && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        // SAFETY: feature-detected avx2+fma and bounded by min length `n`.
+        unsafe { swiglu_avx2(gate.as_ptr(), up.as_ptr(), out.as_mut_ptr(), n) };
+        return;
+    }
+    for ((o, &g), &u) in out[..n].iter_mut().zip(&gate[..n]).zip(&up[..n]) {
         *o = g / (1.0 + (-g).exp()) * u;
     }
 }
@@ -811,22 +946,12 @@ fn attention_kv_group(
         // 2. Softmax normalization per query head (stored normalized in-place).
         for g in 0..group {
             let mut m = mx_sl[g];
-            if let Some(sk) = sinks {
-                m = m.max(sk[h0 + g]);
+            let sk = sinks.map(|s| s[h0 + g]);
+            if let Some(sv) = sk {
+                m = m.max(sv);
             }
             let row = &mut scores[g * seq_len..(g + 1) * seq_len];
-            let mut sum = 0f32;
-            for s in row.iter_mut() {
-                *s = (*s - m).exp();
-                sum += *s;
-            }
-            if let Some(sk) = sinks {
-                sum += (sk[h0 + g] - m).exp();
-            }
-            let inv_sum = 1.0 / sum;
-            for s in row.iter_mut() {
-                *s *= inv_sum;
-            }
+            softmax_row_inplace(row, m, sk, use_avx2);
         }
 
         // 3. P * V pass: page-by-page, sharing each V vector across all `group` query heads.
@@ -1242,22 +1367,12 @@ fn attention_kv_group_f16(
 
         for g in 0..group {
             let mut m = mx_sl[g];
-            if let Some(sk) = sinks {
-                m = m.max(sk[h0 + g]);
+            let sk = sinks.map(|s| s[h0 + g]);
+            if let Some(sv) = sk {
+                m = m.max(sv);
             }
             let row = &mut scores[g * seq_len..(g + 1) * seq_len];
-            let mut sum = 0f32;
-            for s in row.iter_mut() {
-                *s = (*s - m).exp();
-                sum += *s;
-            }
-            if let Some(sk) = sinks {
-                sum += (sk[h0 + g] - m).exp();
-            }
-            let inv_sum = 1.0 / sum;
-            for s in row.iter_mut() {
-                *s *= inv_sum;
-            }
+            softmax_row_inplace(row, m, sk, use_f16c);
         }
 
         out_grp.fill(0.0);
@@ -2238,5 +2353,41 @@ mod tests {
             "cpu attention (32q/8kv, hd=128, pos=1023): f32={ms32:.3} ms/call, f16={ms16:.3} ms/call ({:.2}x)",
             ms32 / ms16
         );
+    }
+
+    #[test]
+    fn avx2_swiglu_and_softmax_match_scalar() {
+        let n = 1029usize;
+        let gate: Vec<f32> = (0..n)
+            .map(|i| match i {
+                0 => 0.0,
+                1 => -100.0,
+                2 => -87.3,
+                3 => 80.0,
+                _ => ((i as f32 * 0.137) % 30.0) - 15.0,
+            })
+            .collect();
+        let up: Vec<f32> = (0..n).map(|i| ((i * 31 % 97) as f32 - 48.0) * 0.05).collect();
+        let mut got = vec![0.0f32; n];
+        swiglu(&gate, &up, &mut got);
+        for i in 0..n {
+            let want = gate[i] / (1.0 + (-gate[i]).exp()) * up[i];
+            let err = (got[i] - want).abs();
+            let tol = 2e-6 * (1.0 + want.abs());
+            assert!(err <= tol, "swiglu[{i}] g={}: got={} want={} err={err}", gate[i], got[i], want);
+        }
+        let mut row: Vec<f32> = (0..517).map(|i| ((i * 73 % 211) as f32 - 105.0) * 0.1).collect();
+        let mut row_ref = row.clone();
+        let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        softmax_row_inplace(&mut row, mx, Some(0.5), true);
+        softmax_row_inplace(&mut row_ref, mx, Some(0.5), false);
+        for i in 0..row.len() {
+            assert!(
+                (row[i] - row_ref[i]).abs() < 2e-6,
+                "softmax[{i}]: got={} want={}",
+                row[i],
+                row_ref[i]
+            );
+        }
     }
 }

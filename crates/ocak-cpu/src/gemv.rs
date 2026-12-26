@@ -1169,6 +1169,10 @@ mod tests {
             GgmlType::Q3K,
             GgmlType::IQ4NL,
             GgmlType::IQ4XS,
+            GgmlType::IQ2XS,
+            GgmlType::IQ2S,
+            GgmlType::IQ3XXS,
+            GgmlType::IQ3S,
             GgmlType::PTQ1_0,
             GgmlType::Q2_0,
             GgmlType::F16,
@@ -1196,7 +1200,12 @@ mod tests {
             GgmlType::Q6K,
             GgmlType::Q8_0,
             GgmlType::Q2K,
+            GgmlType::Q3K,
             GgmlType::IQ4XS,
+            GgmlType::IQ2XS,
+            GgmlType::IQ2S,
+            GgmlType::IQ3XXS,
+            GgmlType::IQ3S,
             GgmlType::F16,
         ] {
             let (k, m, n) = (512usize, 70usize, 9usize); // two four-token groups and a remainder
@@ -1206,6 +1215,35 @@ mod tests {
             gemm(ty, &w, &xs, &mut a, k, m, n);
             gemm_serial(ty, &w, &xs, &mut b, k, m, n);
             assert_eq!(a, b, "{ty:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn gemm_lowbit_bench() {
+        let mut rng = Lcg(77);
+        let (k, m, n) = (2048usize, 2048usize, 64usize);
+        let xs: Vec<f32> = (0..k * n).map(|_| rng.f()).collect();
+        let mut ys = vec![0f32; m * n];
+        for ty in [
+            GgmlType::Q2K,
+            GgmlType::Q3K,
+            GgmlType::IQ2XS,
+            GgmlType::IQ2S,
+            GgmlType::IQ3XXS,
+            GgmlType::IQ3S,
+        ] {
+            let w = random_rows(ty, k, m, &mut rng);
+            let iters = 10usize;
+            gemm(ty, &w, &xs, &mut ys, k, m, n);
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                gemm(ty, &w, &xs, &mut ys, k, m, n);
+                std::hint::black_box(&ys);
+            }
+            let dt = t0.elapsed().as_secs_f64() / iters as f64;
+            let gops = (2.0 * k as f64 * m as f64 * n as f64) / dt / 1e9;
+            println!("{ty:?} ({m}x{k}x{n}): {:.2} ms ({gops:.1} GOPS/s)", dt * 1e3);
         }
     }
 

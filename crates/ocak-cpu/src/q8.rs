@@ -353,6 +353,26 @@ mod avx2 {
         (sc.to_le_bytes(), m.to_le_bytes())
     }
 
+    /// Branchlessly unpack the 8 6-bit scales of a Q4_K / Q5_K superblock from 12 bytes.
+    #[inline(always)]
+    unsafe fn unpack_scales_only_k4(scales: *const u8) -> [u8; 8] {
+        let w0 = std::ptr::read_unaligned(scales as *const u32);
+        let w2 = std::ptr::read_unaligned(scales.add(8) as *const u32);
+        let sc_lo = w0 & 0x3F3F_3F3F;
+        let sc_hi = (w2 & 0x0F0F_0F0F) | ((w0 >> 2) & 0x3030_3030);
+        ((sc_lo as u64) | ((sc_hi as u64) << 32)).to_le_bytes()
+    }
+
+    /// Branchlessly unpack the 8 6-bit mins of a Q4_K / Q5_K superblock from 12 bytes.
+    #[inline(always)]
+    unsafe fn unpack_mins_k4(scales: *const u8) -> [u8; 8] {
+        let w1 = std::ptr::read_unaligned(scales.add(4) as *const u32);
+        let w2 = std::ptr::read_unaligned(scales.add(8) as *const u32);
+        let m_lo = w1 & 0x3F3F_3F3F;
+        let m_hi = ((w2 >> 4) & 0x0F0F_0F0F) | ((w1 >> 2) & 0x3030_3030);
+        ((m_lo as u64) | ((m_hi as u64) << 32)).to_le_bytes()
+    }
+
     /// Horizontally sum four 8×i32 vectors into `[hsum(v0), hsum(v1), hsum(v2), hsum(v3)]`
     /// using pure unpack + add (avoids slower `vphaddd` on Zen 2).
     #[inline]
@@ -362,6 +382,16 @@ mod avx2 {
         let s23 = _mm256_add_epi32(_mm256_unpacklo_epi32(v2, v3), _mm256_unpackhi_epi32(v2, v3));
         let s0123 = _mm256_add_epi32(_mm256_unpacklo_epi64(s01, s23), _mm256_unpackhi_epi64(s01, s23));
         _mm_add_epi32(_mm256_castsi256_si128(s0123), _mm256_extracti128_si256::<1>(s0123))
+    }
+
+    /// Half-reduced 4-vector sum `[low128(t0..3) | high128(t0..3)]` to be merged with a second
+    /// group of 4 via `permute2x128` + a single 256-bit `vpaddd`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn hsum4_half_epi32(v0: __m256i, v1: __m256i, v2: __m256i, v3: __m256i) -> __m256i {
+        let s01 = _mm256_add_epi32(_mm256_unpacklo_epi32(v0, v1), _mm256_unpackhi_epi32(v0, v1));
+        let s23 = _mm256_add_epi32(_mm256_unpacklo_epi32(v2, v3), _mm256_unpackhi_epi32(v2, v3));
+        _mm256_add_epi32(_mm256_unpacklo_epi64(s01, s23), _mm256_unpackhi_epi64(s01, s23))
     }
 
     /// u8 x i8 -> 8 x i32 partial sums.
@@ -2233,13 +2263,13 @@ mod avx2 {
         let p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(w, ld(xq.add(32))), ones);
         let p2 = _mm256_madd_epi16(_mm256_maddubs_epi16(w, ld(xq.add(64))), ones);
         let p3 = _mm256_madd_epi16(_mm256_maddubs_epi16(w, ld(xq.add(96))), ones);
-        let lo = hsum4_epi32(p0, p1, p2, p3);
+        let lo = hsum4_half_epi32(p0, p1, p2, p3);
         let p4 = _mm256_madd_epi16(_mm256_maddubs_epi16(w, ld(xq.add(128))), ones);
         let p5 = _mm256_madd_epi16(_mm256_maddubs_epi16(w, ld(xq.add(160))), ones);
         let p6 = _mm256_madd_epi16(_mm256_maddubs_epi16(w, ld(xq.add(192))), ones);
         let p7 = _mm256_madd_epi16(_mm256_maddubs_epi16(w, ld(xq.add(224))), ones);
-        let hi = hsum4_epi32(p4, p5, p6, p7);
-        _mm256_set_m128i(hi, lo)
+        let hi = hsum4_half_epi32(p4, p5, p6, p7);
+        _mm256_add_epi32(_mm256_permute2x128_si256::<0x20>(lo, hi), _mm256_permute2x128_si256::<0x31>(lo, hi))
     }
 
     #[inline]
@@ -2249,13 +2279,13 @@ mod avx2 {
         let p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(wa, _mm256_sign_epi8(ld(xq.add(32)), wv)), ones);
         let p2 = _mm256_madd_epi16(_mm256_maddubs_epi16(wa, _mm256_sign_epi8(ld(xq.add(64)), wv)), ones);
         let p3 = _mm256_madd_epi16(_mm256_maddubs_epi16(wa, _mm256_sign_epi8(ld(xq.add(96)), wv)), ones);
-        let lo = hsum4_epi32(p0, p1, p2, p3);
+        let lo = hsum4_half_epi32(p0, p1, p2, p3);
         let p4 = _mm256_madd_epi16(_mm256_maddubs_epi16(wa, _mm256_sign_epi8(ld(xq.add(128)), wv)), ones);
         let p5 = _mm256_madd_epi16(_mm256_maddubs_epi16(wa, _mm256_sign_epi8(ld(xq.add(160)), wv)), ones);
         let p6 = _mm256_madd_epi16(_mm256_maddubs_epi16(wa, _mm256_sign_epi8(ld(xq.add(192)), wv)), ones);
         let p7 = _mm256_madd_epi16(_mm256_maddubs_epi16(wa, _mm256_sign_epi8(ld(xq.add(224)), wv)), ones);
-        let hi = hsum4_epi32(p4, p5, p6, p7);
-        _mm256_set_m128i(hi, lo)
+        let hi = hsum4_half_epi32(p4, p5, p6, p7);
+        _mm256_add_epi32(_mm256_permute2x128_si256::<0x20>(lo, hi), _mm256_permute2x128_si256::<0x31>(lo, hi))
     }
 
     #[target_feature(enable = "avx2,fma,f16c")]
@@ -2272,35 +2302,45 @@ mod avx2 {
         let mask = _mm256_set1_epi8(0x0F);
         let ones = _mm256_set1_epi16(1);
         for (r, dst) in out[..n_rows].iter_mut().enumerate() {
-            let mut wp = w.add(r * rb);
+            let row_w = w.add(r * rb);
+            // Pass 1: dot products only — keeps `dmin`/`m`/`dsum`/`minacc` completely out of the
+            // hot inner loop, eliminating 256-byte `dsum` stack copies and YMM spills per superblock.
+            let mut wp = row_w;
             let mut acc = _mm256_setzero_ps();
-            let mut minacc = _mm256_setzero_ps();
             let mut xq = qs;
             let mut dp = ad;
-            let mut dsp = dsum;
             for _ in 0..n_sb {
-                let (d, dmin) = h2_ptr(wp);
-                let (sc, m) = unpack_scales_k4(wp.add(4));
-                let mut msb = _mm256_setzero_ps();
-                for j in 0..8 {
-                    msb = _mm256_fmadd_ps(_mm256_set1_ps(m[j] as f32), _mm256_loadu_ps(dsp.add(j * 8)), msb);
-                }
-                minacc = _mm256_fmadd_ps(_mm256_set1_ps(dmin), msb, minacc);
+                let d = f16_bits(std::ptr::read_unaligned(wp as *const u16));
+                let sc = unpack_scales_only_k4(wp.add(4));
                 for g in 0..4 {
-                    let q = ld(wp.add(16 + g * 32));
-                    let lo = _mm256_and_si256(q, mask);
-                    let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(q), mask);
+                    let qp = wp.add(16 + g * 32);
+                    let lo = _mm256_and_si256(ld(qp), mask);
                     let f_lo = _mm256_cvtepi32_ps(dot8_u8_block(lo, xq, ones));
                     let k0 = _mm256_mul_ps(_mm256_set1_ps(d * sc[2 * g] as f32), _mm256_loadu_ps(dp));
                     acc = _mm256_fmadd_ps(f_lo, k0, acc);
+                    let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(ld(qp)), mask);
                     let f_hi = _mm256_cvtepi32_ps(dot8_u8_block(hi, xq.add(256), ones));
                     let k1 = _mm256_mul_ps(_mm256_set1_ps(d * sc[2 * g + 1] as f32), _mm256_loadu_ps(dp.add(8)));
                     acc = _mm256_fmadd_ps(f_hi, k1, acc);
                     xq = xq.add(512);
                     dp = dp.add(16);
                 }
-                dsp = dsp.add(64);
                 wp = wp.add(144);
+            }
+            // Pass 2: L1-hot `minacc` accumulation (only 4 YMM regs, zero spills, bit-identical to `dot_q4k`).
+            let mut wp_m = row_w;
+            let mut dsp = dsum;
+            let mut minacc = _mm256_setzero_ps();
+            for _ in 0..n_sb {
+                let dmin = f16_bits(std::ptr::read_unaligned(wp_m.add(2) as *const u16));
+                let m = unpack_mins_k4(wp_m.add(4));
+                let mut msb = _mm256_setzero_ps();
+                for j in 0..8 {
+                    msb = _mm256_fmadd_ps(_mm256_set1_ps(m[j] as f32), _mm256_loadu_ps(dsp.add(j * 8)), msb);
+                }
+                minacc = _mm256_fmadd_ps(_mm256_set1_ps(dmin), msb, minacc);
+                dsp = dsp.add(64);
+                wp_m = wp_m.add(144);
             }
             _mm256_storeu_ps(dst.as_mut_ptr(), _mm256_sub_ps(acc, minacc));
         }
@@ -2321,39 +2361,58 @@ mod avx2 {
         let sixteen = _mm256_set1_epi8(16);
         let ones = _mm256_set1_epi16(1);
         for (r, dst) in out[..n_rows].iter_mut().enumerate() {
-            let mut wp = w.add(r * rb);
+            let row_w = w.add(r * rb);
+            let mut wp = row_w;
             let mut acc = _mm256_setzero_ps();
-            let mut minacc = _mm256_setzero_ps();
             let mut xq = qs;
             let mut dp = ad;
-            let mut dsp = dsum;
             for _ in 0..n_sb {
-                let (d, dmin) = h2_ptr(wp);
-                let (sc, m) = unpack_scales_k4(wp.add(4));
-                let mut msb = _mm256_setzero_ps();
-                for j in 0..8 {
-                    msb = _mm256_fmadd_ps(_mm256_set1_ps(m[j] as f32), _mm256_loadu_ps(dsp.add(j * 8)), msb);
-                }
-                minacc = _mm256_fmadd_ps(_mm256_set1_ps(dmin), msb, minacc);
-                let mut qh_cur = ld(wp.add(16));
+                let d = f16_bits(std::ptr::read_unaligned(wp as *const u16));
+                let sc = unpack_scales_only_k4(wp.add(4));
+                let qhp = wp.add(16);
                 for g in 0..4 {
-                    let q = ld(wp.add(48 + g * 32));
-                    let h1 = _mm256_and_si256(_mm256_slli_epi16::<4>(qh_cur), sixteen);
-                    let h2 = _mm256_and_si256(_mm256_slli_epi16::<3>(qh_cur), sixteen);
-                    qh_cur = _mm256_srli_epi16::<2>(qh_cur);
-                    let lo = _mm256_or_si256(_mm256_and_si256(q, mask), h1);
-                    let hi = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16::<4>(q), mask), h2);
+                    let qp = wp.add(48 + g * 32);
+                    let qh = ld(qhp);
+                    let h1 = match g {
+                        0 => _mm256_and_si256(_mm256_slli_epi16::<4>(qh), sixteen),
+                        1 => _mm256_and_si256(_mm256_slli_epi16::<2>(qh), sixteen),
+                        2 => _mm256_and_si256(qh, sixteen),
+                        _ => _mm256_and_si256(_mm256_srli_epi16::<2>(qh), sixteen),
+                    };
+                    let lo = _mm256_or_si256(_mm256_and_si256(ld(qp), mask), h1);
                     let f_lo = _mm256_cvtepi32_ps(dot8_u8_block(lo, xq, ones));
                     let k0 = _mm256_mul_ps(_mm256_set1_ps(d * sc[2 * g] as f32), _mm256_loadu_ps(dp));
                     acc = _mm256_fmadd_ps(f_lo, k0, acc);
+
+                    let qh = ld(qhp);
+                    let h2 = match g {
+                        0 => _mm256_and_si256(_mm256_slli_epi16::<3>(qh), sixteen),
+                        1 => _mm256_and_si256(_mm256_slli_epi16::<1>(qh), sixteen),
+                        2 => _mm256_and_si256(_mm256_srli_epi16::<1>(qh), sixteen),
+                        _ => _mm256_and_si256(_mm256_srli_epi16::<3>(qh), sixteen),
+                    };
+                    let hi = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16::<4>(ld(qp)), mask), h2);
                     let f_hi = _mm256_cvtepi32_ps(dot8_u8_block(hi, xq.add(256), ones));
                     let k1 = _mm256_mul_ps(_mm256_set1_ps(d * sc[2 * g + 1] as f32), _mm256_loadu_ps(dp.add(8)));
                     acc = _mm256_fmadd_ps(f_hi, k1, acc);
                     xq = xq.add(512);
                     dp = dp.add(16);
                 }
-                dsp = dsp.add(64);
                 wp = wp.add(176);
+            }
+            let mut wp_m = row_w;
+            let mut dsp = dsum;
+            let mut minacc = _mm256_setzero_ps();
+            for _ in 0..n_sb {
+                let dmin = f16_bits(std::ptr::read_unaligned(wp_m.add(2) as *const u16));
+                let m = unpack_mins_k4(wp_m.add(4));
+                let mut msb = _mm256_setzero_ps();
+                for j in 0..8 {
+                    msb = _mm256_fmadd_ps(_mm256_set1_ps(m[j] as f32), _mm256_loadu_ps(dsp.add(j * 8)), msb);
+                }
+                minacc = _mm256_fmadd_ps(_mm256_set1_ps(dmin), msb, minacc);
+                dsp = dsp.add(64);
+                wp_m = wp_m.add(176);
             }
             _mm256_storeu_ps(dst.as_mut_ptr(), _mm256_sub_ps(acc, minacc));
         }
@@ -2386,23 +2445,26 @@ mod avx2 {
                 let dv = _mm256_set1_ps(d);
                 let sc = wp.add(192);
                 for n in 0..2 {
-                    let ql0 = ld(wp.add(64 * n));
-                    let ql1 = ld(wp.add(64 * n + 32));
-                    let qh = ld(wp.add(128 + 32 * n));
+                    let ql0p = wp.add(64 * n);
+                    let ql1p = wp.add(64 * n + 32);
+                    let qhp = wp.add(128 + 32 * n);
                     for j in 0..4 {
                         let qj = match j {
-                            0 => _mm256_or_si256(_mm256_and_si256(ql0, m4), _mm256_slli_epi16::<4>(_mm256_and_si256(qh, m3))),
+                            0 => _mm256_or_si256(
+                                _mm256_and_si256(ld(ql0p), m4),
+                                _mm256_slli_epi16::<4>(_mm256_and_si256(ld(qhp), m3)),
+                            ),
                             1 => _mm256_or_si256(
-                                _mm256_and_si256(ql1, m4),
-                                _mm256_slli_epi16::<4>(_mm256_and_si256(_mm256_srli_epi16::<2>(qh), m3)),
+                                _mm256_and_si256(ld(ql1p), m4),
+                                _mm256_slli_epi16::<4>(_mm256_and_si256(_mm256_srli_epi16::<2>(ld(qhp)), m3)),
                             ),
                             2 => _mm256_or_si256(
-                                _mm256_and_si256(_mm256_srli_epi16::<4>(ql0), m4),
-                                _mm256_slli_epi16::<4>(_mm256_and_si256(_mm256_srli_epi16::<4>(qh), m3)),
+                                _mm256_and_si256(_mm256_srli_epi16::<4>(ld(ql0p)), m4),
+                                _mm256_slli_epi16::<4>(_mm256_and_si256(_mm256_srli_epi16::<4>(ld(qhp)), m3)),
                             ),
                             _ => _mm256_or_si256(
-                                _mm256_and_si256(_mm256_srli_epi16::<4>(ql1), m4),
-                                _mm256_slli_epi16::<4>(_mm256_and_si256(_mm256_srli_epi16::<6>(qh), m3)),
+                                _mm256_and_si256(_mm256_srli_epi16::<4>(ld(ql1p)), m4),
+                                _mm256_slli_epi16::<4>(_mm256_and_si256(_mm256_srli_epi16::<6>(ld(qhp)), m3)),
                             ),
                         };
                         let s0 = *sc.add(8 * n + 2 * j) as i8 as i32;

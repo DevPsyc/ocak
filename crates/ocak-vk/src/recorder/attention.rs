@@ -1183,7 +1183,8 @@ impl<'a> Recorder<'a> {
         // is the one the split below uses (GQA grows it with the context).
         let group = n_heads / n_kv_heads.max(1);
         let gqa = attn_gqa_enabled() && group >= 2 && n_heads.is_multiple_of(n_kv_heads) && head_dim <= 512 && head_dim.is_multiple_of(2);
-        let chunk = if gqa { attn_gqa_chunk(n_t) } else { attn_split_chunk(n_t) };
+        let amd_apu = self.ctx.is_amd_apu();
+        let chunk = if gqa { attn_gqa_chunk(n_t, amd_apu) } else { attn_split_chunk(n_t) };
         let max_split_bytes = n_heads as u64 * n_t.div_ceil(chunk) as u64 * (head_dim as u64 + 2) * 4;
         if !self.attn_split || n_t <= attn_split_min_tokens() || max_split_bytes > self.ctx.attn_scratch_bytes || pos < self.attn_vis_end {
             if let Some(bs) = kv_hadamard_k_bs(head_dim) {
@@ -1246,7 +1247,7 @@ impl<'a> Recorder<'a> {
                 None
             };
         let chunk = if gqa_pipe.is_some() {
-            attn_gqa_chunk(n_t)
+            attn_gqa_chunk(n_t, amd_apu)
         } else {
             attn_split_chunk(n_t)
         };
@@ -1346,8 +1347,9 @@ impl<'a> Recorder<'a> {
         let group = n_heads / n_kv_heads.max(1);
         // More than 256 would need twice the registers of the wide build.
         let gqa = attn_gqa_enabled() && group >= 2 && n_heads.is_multiple_of(n_kv_heads) && head_dim <= 256 && head_dim.is_multiple_of(4);
+        let amd_apu = self.ctx.is_amd_apu();
         let n_t = pos + 1;
-        let chunk = attn_gqa_chunk(n_t);
+        let chunk = attn_gqa_chunk(n_t, amd_apu);
         let n_splits = n_t.div_ceil(chunk);
         let row_floats = n_heads as u64 * n_splits as u64 * (head_dim as u64 + 2);
         let bytes = 2 * row_floats * 4;
@@ -1361,7 +1363,7 @@ impl<'a> Recorder<'a> {
             || kv_hadamard_k_bs(head_dim).is_some()
             || kv_hadamard_v_bs(head_dim).is_some()
             // Both tokens must be split as they would be alone, or the sums round differently.
-            || attn_gqa_chunk(n_t + 1) != chunk
+            || attn_gqa_chunk(n_t + 1, amd_apu) != chunk
             || (n_t + 1).div_ceil(chunk) != n_splits
         {
             return false;

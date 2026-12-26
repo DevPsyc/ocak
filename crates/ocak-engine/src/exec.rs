@@ -23,7 +23,7 @@ pub enum EngineError {
     Nan,
 }
 
-/// What the sampler and the Vulkan argmax give instead of a token when no logit is a number.
+/// What the sampler and the GPU argmax give instead of a token when no logit is a number.
 pub const NO_TOKEN: u32 = u32::MAX;
 
 impl EngineError {

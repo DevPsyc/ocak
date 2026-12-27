@@ -5,6 +5,7 @@
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Map, Value};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -403,12 +404,30 @@ fn write_json(path: &Path, v: &Value, dry_run: bool) -> Result<()> {
     replace_file(path, &text)
 }
 
+/// The file keeps its permissions, since it can hold an API key, and a symlink keeps pointing at it.
 fn replace_file(path: &Path, text: &str) -> Result<()> {
+    let path = &std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let permissions = std::fs::metadata(path).ok().map(|m| m.permissions());
     let mut tmp = path.as_os_str().to_os_string();
-    tmp.push(".ocak-tmp");
+    tmp.push(format!(".ocak-tmp{}", std::process::id()));
     let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    // From the start, so that nobody else can open the temporary file before `set_permissions`.
+    #[cfg(unix)]
+    if let Some(p) = &permissions {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(p.mode() & 0o777);
+    }
+    let mut file = options.open(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
+    let written = file
+        .write_all(text.as_bytes())
+        .and_then(|_| permissions.map_or(Ok(()), |p| file.set_permissions(p)));
+    drop(file); // Windows does not rename an open file
+    if let Err(e) = written.and_then(|_| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("writing {}", path.display()));
+    }
     Ok(())
 }
 
@@ -735,6 +754,39 @@ mod tests {
         assert!(!path.exists(), "a config only Ocak used is deleted");
         std::fs::write(&path, "{ // comment\n}").unwrap();
         assert!(read_json(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_file_keeps_the_mode_and_a_symlink() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("ocak-connect-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("dotfiles")).unwrap();
+        let (file, link) = (dir.join("dotfiles").join("settings.json"), dir.join("settings.json"));
+        std::fs::write(&file, "old").unwrap();
+        symlink(&file, &link).unwrap();
+        // 0666 has bits that the usual umask takes away from a new file.
+        for mode in [0o600, 0o666] {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+            replace_file(&file, "direct").unwrap();
+            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, mode);
+        }
+        replace_file(&link, "linked").unwrap();
+        assert!(link.is_symlink(), "the link is not replaced by a file");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "linked");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_file_leaves_no_temporary_file_after_an_error() {
+        let dir = std::env::temp_dir().join(format!("ocak-connect-tmp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // A directory in place of the file: the rename fails.
+        std::fs::create_dir_all(dir.join("settings.json")).unwrap();
+        assert!(replace_file(&dir.join("settings.json"), "text").is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

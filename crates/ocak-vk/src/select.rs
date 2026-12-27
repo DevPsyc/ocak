@@ -230,7 +230,9 @@ pub fn idx_score_slice() -> u32 {
 /// Measured (daemon, 64K-token prefill, adjacent pairs): on 939.6/944.4 vs off
 /// 896.6/921.2 tok/s (+2.5..4.8%), but a 185K-token prompt gave 512 tok of `!`.
 /// Likely NaN: the product of a chunk's gates could underflow to 0 and was divided
-/// by; it is a sum of logs now. Off until that prompt is measured again (on in tests).
+/// by; it is a sum of logs now. That prompt was not measured again.
+/// RX 9060 XT (RADV), Qwen4 35B-A3B IQ3_XXS, medians of 3: on 1522 vs off 1789 tok/s at
+/// 16K tokens (-15%), 1439 vs 1679 at 64K (-14%). Off by default for that (on in tests).
 pub(crate) fn deltanet_chunk() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| cfg!(test) || std::env::var("OCAK_DELTANET_CHUNK").is_ok_and(|v| v != "0"))

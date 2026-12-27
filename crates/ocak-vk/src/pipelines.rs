@@ -185,7 +185,7 @@ pub(crate) struct Pipelines {
     pub(crate) idx_topk: PipelineBundle,
     pub(crate) idx_score: PipelineBundle,
     pub(crate) idx_score4: PipelineBundle,
-    pub(crate) attn_sparse: PipelineBundle,
+    pub(crate) attn_sparse: Option<PipelineBundle>,
     pub(crate) split_qg: PipelineBundle,
     pub(crate) mul_sigmoid: PipelineBundle,
     pub(crate) mul_head_sigmoid: PipelineBundle,
@@ -266,7 +266,7 @@ pub(crate) struct Pipelines {
     pub(crate) moe_stage_listed: PipelineBundle,
     pub(crate) inkling_kv_store: PipelineBundle,
     pub(crate) inkling_attn_batch: PipelineBundle,
-    pub(crate) inkling_attn_prefill: PipelineBundle,
+    pub(crate) inkling_attn_prefill: Option<PipelineBundle>,
     pub(crate) inkling_attn_prefill_f2: Option<PipelineBundle>,
     pub(crate) mla_attn_prefill: PipelineBundle,
     pub(crate) inkling_attn_split: PipelineBundle,
@@ -279,10 +279,10 @@ pub(crate) struct Pipelines {
     /// Unabsorbed MLA prefill attention for nope=192, value=256 (GLM-4.7-Flash / DeepSeek2 256/256).
     pub(crate) mla_mha_prefill_256: Option<(PipelineBundle, u32)>,
     pub(crate) mla_unpack_latent: PipelineBundle,
-    pub(crate) attention_prefill_128: PipelineBundle,
+    pub(crate) attention_prefill_128: Option<PipelineBundle>,
     /// Shared-memory build for head_dim 129..=256, sized to the device's shared memory, and its query rows per
     /// workgroup.
-    pub(crate) attention_prefill_256: PipelineBundle,
+    pub(crate) attention_prefill_256: Option<PipelineBundle>,
     pub(crate) attention_prefill_256_rows: u32,
     /// Shared-memory build for head_dim 257..=512; `None` when the device has too little.
     pub(crate) attention_prefill_512: Option<PipelineBundle>,
@@ -414,7 +414,6 @@ impl Pipelines {
             &self.idx_topk,
             &self.idx_score,
             &self.idx_score4,
-            &self.attn_sparse,
             &self.split_qg,
             &self.mul_sigmoid,
             &self.mul_head_sigmoid,
@@ -497,6 +496,10 @@ impl Pipelines {
         .chain(self.qmvqr.iter())
         .chain(self.qmvqr16.iter())
         .chain(self.qmvqi.iter())
+        .chain(self.attn_sparse.iter())
+        .chain(self.inkling_attn_prefill.iter())
+        .chain(self.attention_prefill_128.iter())
+        .chain(self.attention_prefill_256.iter())
         .chain(self.attention_prefill_128_f2.iter())
         .chain(self.mla_attn_prefill_f2.iter())
         .chain(self.mla_mha_prefill.iter().map(|(p, _)| p))
@@ -516,12 +519,9 @@ impl Pipelines {
             &self.moe_stage_listed,
             &self.inkling_kv_store,
             &self.inkling_attn_batch,
-            &self.inkling_attn_prefill,
             &self.mla_attn_prefill,
             &self.inkling_attn_split,
             &self.inkling_attn_merge,
-            &self.attention_prefill_128,
-            &self.attention_prefill_256,
             &self.quant_q8,
             &self.quant_q8_256,
             &self.sum_splits,
@@ -647,6 +647,7 @@ impl Pipelines {
         row_tiles: bool,
         coopmat: bool,
         coopmat_attn: bool,
+        has_fp16: bool,
         cache: vk::PipelineCache,
     ) -> Result<Self, VkError> {
         // The packed fp16 build of a module on AMD, where it was measured (GCN 5: up to 3.5x, RDNA2: 1.02-1.3x per prompt).
@@ -894,10 +895,12 @@ impl Pipelines {
             idx_topk: bp(include_bytes!(concat!(env!("OUT_DIR"), "/idx_topk.spv")), "idx_topk", 5, 32)?,
             idx_score: bp(include_bytes!(concat!(env!("OUT_DIR"), "/idx_score.spv")), "idx_score", 5, 32)?,
             idx_score4: bp(include_bytes!(concat!(env!("OUT_DIR"), "/idx_score4.spv")), "idx_score4", 5, 32)?,
-            attn_sparse: if has_mixed_dot {
-                bp(kv_spv!("attn_sparse_f2"), "attn_sparse", 7, 40)?
+            attn_sparse: if !has_fp16 {
+                None
+            } else if has_mixed_dot {
+                Some(bp(kv_spv!("attn_sparse_f2"), "attn_sparse", 7, 40)?)
             } else {
-                bp(kv_spv!("attn_sparse"), "attn_sparse", 7, 40)?
+                Some(bp(kv_spv!("attn_sparse"), "attn_sparse", 7, 40)?)
             },
             gated_rms_norm: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/gated_rms_norm.spv")),
@@ -1100,60 +1103,68 @@ impl Pipelines {
                 12,
                 72,
             )?,
-            qmmt: vec![
-                bp(pack16_spv!("qmmt_q4_k"), "qmmt_q4_k", 4, 36)?,
-                bp(pack16_spv!("qmmt_q5_k"), "qmmt_q5_k", 4, 36)?,
-                bp(pack16_spv!("qmmt_q6_k"), "qmmt_q6_k", 4, 36)?,
-                bp(pack16_spv!("qmmt_q2_k"), "qmmt_q2_k", 4, 36)?,
-                bp(pack16_spv!("qmmt_q3_k"), "qmmt_q3_k", 4, 36)?,
-                bp(pack16_spv!("qmmt_q8_0"), "qmmt_q8_0", 4, 36)?,
-                bp(pack16_spv!("qmmt_q4_0"), "qmmt_q4_0", 4, 36)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_f16.spv")), "qmmt_f16", 4, 36)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_f32.spv")), "qmmt_f32", 4, 36)?,
-                bp(pack16_spv!("qmmt_iq3_s"), "qmmt_iq3_s", 4, 36)?,
-                bp(pack16_spv!("qmmt_iq3_xxs"), "qmmt_iq3_xxs", 4, 36)?,
-                bp(pack16_spv!("qmmt_iq2_xs"), "qmmt_iq2_xs", 4, 36)?,
-                bp(pack16_spv!("qmmt_iq2_s"), "qmmt_iq2_s", 4, 36)?,
-                bp(pack16_spv!("qmmt_iq2_xxs"), "qmmt_iq2_xxs", 4, 36)?,
-                bp(pack16_spv!("qmmt_iq1_s"), "qmmt_iq1_s", 4, 36)?,
-                bp(pack16_spv!("qmmt_iq1_m"), "qmmt_iq1_m", 4, 36)?,
-                bp(pack16_spv!("qmmt_iq4_xs"), "qmmt_iq4_xs", 4, 36)?,
-                bp(pack16_spv!("qmmt_iq4_nl"), "qmmt_iq4_nl", 4, 36)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_bf16.spv")), "qmmt_bf16", 4, 36)?,
-                bp(pack16_spv!("qmmt_nvfp4"), "qmmt_nvfp4", 4, 36)?,
-                bp(pack16_spv!("qmmt_ptq1_0"), "qmmt_ptq1_0", 4, 36)?,
-                bp(pack16_spv!("qmmt_q5_0"), "qmmt_q5_0", 4, 36)?,
-                bp(pack16_spv!("qmmt_q5_1"), "qmmt_q5_1", 4, 36)?,
-                bp(pack16_spv!("qmmt_mxfp4"), "qmmt_mxfp4", 4, 36)?,
-                bp(pack16_spv!("qmmt_q2_0"), "qmmt_q2_0", 4, 36)?,
-            ],
-            qmmg: vec![
-                bp(pack16_spv!("qmmg_q4_k"), "qmmg_q4_k", 5, 52)?,
-                bp(pack16_spv!("qmmg_q5_k"), "qmmg_q5_k", 5, 52)?,
-                bp(pack16_spv!("qmmg_q6_k"), "qmmg_q6_k", 5, 52)?,
-                bp(pack16_spv!("qmmg_q2_k"), "qmmg_q2_k", 5, 52)?,
-                bp(pack16_spv!("qmmg_q3_k"), "qmmg_q3_k", 5, 52)?,
-                bp(pack16_spv!("qmmg_q8_0"), "qmmg_q8_0", 5, 52)?,
-                bp(pack16_spv!("qmmg_q4_0"), "qmmg_q4_0", 5, 52)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_f16.spv")), "qmmg_f16", 5, 52)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_f32.spv")), "qmmg_f32", 5, 52)?,
-                bp(pack16_spv!("qmmg_iq3_s"), "qmmg_iq3_s", 5, 52)?,
-                bp(pack16_spv!("qmmg_iq3_xxs"), "qmmg_iq3_xxs", 5, 52)?,
-                bp(pack16_spv!("qmmg_iq2_xs"), "qmmg_iq2_xs", 5, 52)?,
-                bp(pack16_spv!("qmmg_iq2_s"), "qmmg_iq2_s", 5, 52)?,
-                bp(pack16_spv!("qmmg_iq2_xxs"), "qmmg_iq2_xxs", 5, 52)?,
-                bp(pack16_spv!("qmmg_iq1_s"), "qmmg_iq1_s", 5, 52)?,
-                bp(pack16_spv!("qmmg_iq1_m"), "qmmg_iq1_m", 5, 52)?,
-                bp(pack16_spv!("qmmg_iq4_xs"), "qmmg_iq4_xs", 5, 52)?,
-                bp(pack16_spv!("qmmg_iq4_nl"), "qmmg_iq4_nl", 5, 52)?,
-                bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_bf16.spv")), "qmmg_bf16", 5, 52)?,
-                bp(pack16_spv!("qmmg_nvfp4"), "qmmg_nvfp4", 5, 52)?,
-                bp(pack16_spv!("qmmg_ptq1_0"), "qmmg_ptq1_0", 5, 52)?,
-                bp(pack16_spv!("qmmg_q5_0"), "qmmg_q5_0", 5, 52)?,
-                bp(pack16_spv!("qmmg_q5_1"), "qmmg_q5_1", 5, 52)?,
-                bp(pack16_spv!("qmmg_mxfp4"), "qmmg_mxfp4", 5, 52)?,
-                bp(pack16_spv!("qmmg_q2_0"), "qmmg_q2_0", 5, 52)?,
-            ],
+            qmmt: if has_fp16 {
+                vec![
+                    bp(pack16_spv!("qmmt_q4_k"), "qmmt_q4_k", 4, 36)?,
+                    bp(pack16_spv!("qmmt_q5_k"), "qmmt_q5_k", 4, 36)?,
+                    bp(pack16_spv!("qmmt_q6_k"), "qmmt_q6_k", 4, 36)?,
+                    bp(pack16_spv!("qmmt_q2_k"), "qmmt_q2_k", 4, 36)?,
+                    bp(pack16_spv!("qmmt_q3_k"), "qmmt_q3_k", 4, 36)?,
+                    bp(pack16_spv!("qmmt_q8_0"), "qmmt_q8_0", 4, 36)?,
+                    bp(pack16_spv!("qmmt_q4_0"), "qmmt_q4_0", 4, 36)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_f16.spv")), "qmmt_f16", 4, 36)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_f32.spv")), "qmmt_f32", 4, 36)?,
+                    bp(pack16_spv!("qmmt_iq3_s"), "qmmt_iq3_s", 4, 36)?,
+                    bp(pack16_spv!("qmmt_iq3_xxs"), "qmmt_iq3_xxs", 4, 36)?,
+                    bp(pack16_spv!("qmmt_iq2_xs"), "qmmt_iq2_xs", 4, 36)?,
+                    bp(pack16_spv!("qmmt_iq2_s"), "qmmt_iq2_s", 4, 36)?,
+                    bp(pack16_spv!("qmmt_iq2_xxs"), "qmmt_iq2_xxs", 4, 36)?,
+                    bp(pack16_spv!("qmmt_iq1_s"), "qmmt_iq1_s", 4, 36)?,
+                    bp(pack16_spv!("qmmt_iq1_m"), "qmmt_iq1_m", 4, 36)?,
+                    bp(pack16_spv!("qmmt_iq4_xs"), "qmmt_iq4_xs", 4, 36)?,
+                    bp(pack16_spv!("qmmt_iq4_nl"), "qmmt_iq4_nl", 4, 36)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_bf16.spv")), "qmmt_bf16", 4, 36)?,
+                    bp(pack16_spv!("qmmt_nvfp4"), "qmmt_nvfp4", 4, 36)?,
+                    bp(pack16_spv!("qmmt_ptq1_0"), "qmmt_ptq1_0", 4, 36)?,
+                    bp(pack16_spv!("qmmt_q5_0"), "qmmt_q5_0", 4, 36)?,
+                    bp(pack16_spv!("qmmt_q5_1"), "qmmt_q5_1", 4, 36)?,
+                    bp(pack16_spv!("qmmt_mxfp4"), "qmmt_mxfp4", 4, 36)?,
+                    bp(pack16_spv!("qmmt_q2_0"), "qmmt_q2_0", 4, 36)?,
+                ]
+            } else {
+                Vec::new()
+            },
+            qmmg: if has_fp16 {
+                vec![
+                    bp(pack16_spv!("qmmg_q4_k"), "qmmg_q4_k", 5, 52)?,
+                    bp(pack16_spv!("qmmg_q5_k"), "qmmg_q5_k", 5, 52)?,
+                    bp(pack16_spv!("qmmg_q6_k"), "qmmg_q6_k", 5, 52)?,
+                    bp(pack16_spv!("qmmg_q2_k"), "qmmg_q2_k", 5, 52)?,
+                    bp(pack16_spv!("qmmg_q3_k"), "qmmg_q3_k", 5, 52)?,
+                    bp(pack16_spv!("qmmg_q8_0"), "qmmg_q8_0", 5, 52)?,
+                    bp(pack16_spv!("qmmg_q4_0"), "qmmg_q4_0", 5, 52)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_f16.spv")), "qmmg_f16", 5, 52)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_f32.spv")), "qmmg_f32", 5, 52)?,
+                    bp(pack16_spv!("qmmg_iq3_s"), "qmmg_iq3_s", 5, 52)?,
+                    bp(pack16_spv!("qmmg_iq3_xxs"), "qmmg_iq3_xxs", 5, 52)?,
+                    bp(pack16_spv!("qmmg_iq2_xs"), "qmmg_iq2_xs", 5, 52)?,
+                    bp(pack16_spv!("qmmg_iq2_s"), "qmmg_iq2_s", 5, 52)?,
+                    bp(pack16_spv!("qmmg_iq2_xxs"), "qmmg_iq2_xxs", 5, 52)?,
+                    bp(pack16_spv!("qmmg_iq1_s"), "qmmg_iq1_s", 5, 52)?,
+                    bp(pack16_spv!("qmmg_iq1_m"), "qmmg_iq1_m", 5, 52)?,
+                    bp(pack16_spv!("qmmg_iq4_xs"), "qmmg_iq4_xs", 5, 52)?,
+                    bp(pack16_spv!("qmmg_iq4_nl"), "qmmg_iq4_nl", 5, 52)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_bf16.spv")), "qmmg_bf16", 5, 52)?,
+                    bp(pack16_spv!("qmmg_nvfp4"), "qmmg_nvfp4", 5, 52)?,
+                    bp(pack16_spv!("qmmg_ptq1_0"), "qmmg_ptq1_0", 5, 52)?,
+                    bp(pack16_spv!("qmmg_q5_0"), "qmmg_q5_0", 5, 52)?,
+                    bp(pack16_spv!("qmmg_q5_1"), "qmmg_q5_1", 5, 52)?,
+                    bp(pack16_spv!("qmmg_mxfp4"), "qmmg_mxfp4", 5, 52)?,
+                    bp(pack16_spv!("qmmg_q2_0"), "qmmg_q2_0", 5, 52)?,
+                ]
+            } else {
+                Vec::new()
+            },
             qmvi: vec![
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvi_q4_k.spv")), "qmvi_q4_k", 5, 32)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvi_q5_k.spv")), "qmvi_q5_k", 5, 32)?,
@@ -1266,7 +1277,9 @@ impl Pipelines {
                 3,
                 16,
             )?,
-            mla_mha_prefill: {
+            mla_mha_prefill: if !has_fp16 {
+                None
+            } else {
                 let build = match qreg {
                     _ if has_mixed_dot => Some((
                         &include_bytes!(concat!(env!("OUT_DIR"), "/mla_mha_prefill_f2.spv"))[..],
@@ -1290,7 +1303,9 @@ impl Pipelines {
                     None => None,
                 }
             },
-            mla_mha_prefill_256: {
+            mla_mha_prefill_256: if !has_fp16 {
+                None
+            } else {
                 let build = match qreg {
                     _ if has_mixed_dot => Some((
                         &include_bytes!(concat!(env!("OUT_DIR"), "/mla_mha_prefill_256_f2.spv"))[..],
@@ -1314,7 +1329,7 @@ impl Pipelines {
                     None => None,
                 }
             },
-            mla_attn_prefill_f2: if has_mixed_dot {
+            mla_attn_prefill_f2: if has_fp16 && has_mixed_dot {
                 Some(bp(
                     include_bytes!(concat!(env!("OUT_DIR"), "/mla_attn_prefill_f2.spv")),
                     "mla_attn_prefill_f2",
@@ -1324,13 +1339,17 @@ impl Pipelines {
             } else {
                 None
             },
-            inkling_attn_prefill: bp(
-                include_bytes!(concat!(env!("OUT_DIR"), "/inkling_attn_prefill.spv")),
-                "inkling_attn_prefill",
-                10,
-                92,
-            )?,
-            inkling_attn_prefill_f2: if has_mixed_dot {
+            inkling_attn_prefill: if has_fp16 {
+                Some(bp(
+                    include_bytes!(concat!(env!("OUT_DIR"), "/inkling_attn_prefill.spv")),
+                    "inkling_attn_prefill",
+                    10,
+                    92,
+                )?)
+            } else {
+                None
+            },
+            inkling_attn_prefill_f2: if has_fp16 && has_mixed_dot {
                 Some(bp(
                     include_bytes!(concat!(env!("OUT_DIR"), "/inkling_attn_prefill_f2.spv")),
                     "inkling_attn_prefill_f2",
@@ -1340,27 +1359,31 @@ impl Pipelines {
             } else {
                 None
             },
-            attention_prefill_128: bp_attn(
-                if pack16 {
-                    kv_spv!("attention_prefill_128_p16")
-                } else {
-                    kv_spv!("attention_prefill_128")
-                },
-                "attention_prefill_128",
-                5,
-                52,
-            )?,
-            attention_prefill_128_f2: if has_mixed_dot {
+            attention_prefill_128: if has_fp16 {
+                Some(bp_attn(
+                    if pack16 {
+                        kv_spv!("attention_prefill_128_p16")
+                    } else {
+                        kv_spv!("attention_prefill_128")
+                    },
+                    "attention_prefill_128",
+                    5,
+                    52,
+                )?)
+            } else {
+                None
+            },
+            attention_prefill_128_f2: if has_fp16 && has_mixed_dot {
                 Some(bp(kv_spv!("attention_prefill_128_f2"), "attention_prefill_128_f2", 5, 52)?)
             } else {
                 None
             },
-            attention_prefill_256_f2: if has_mixed_dot && shared_max >= PREFILL_256_SHARED {
+            attention_prefill_256_f2: if has_fp16 && has_mixed_dot && shared_max >= PREFILL_256_SHARED {
                 Some(bp(kv_spv!("attention_prefill_256_f2"), "attention_prefill_256_f2", 5, 52)?)
             } else {
                 None
             },
-            attention_prefill_cm: if coopmat_attn {
+            attention_prefill_cm: if has_fp16 && coopmat_attn {
                 let spv = include_bytes!(concat!(env!("OUT_DIR"), "/attention_prefill_cm_128.spv"));
                 let wave = crate::coopmat_attn::WAVE;
                 Some(build_pipeline(
@@ -1377,108 +1400,118 @@ impl Pipelines {
             } else {
                 None
             },
-            attention_prefill_short: match qreg {
-                AttnQreg::Off => None,
-                _ if has_mixed_dot => Some((
-                    128,
-                    bp(kv_spv!("attention_prefill_128qs_f2"), "attention_prefill_128qs_f2", 5, 52)?,
-                    64,
-                )),
-                _ => None,
-            },
-            attention_prefill_q: match qreg {
-                AttnQreg::Off => vec![],
-                _ if has_mixed_dot => vec![
-                    (
-                        128,
-                        bp(kv_spv!("attention_prefill_128q_f2"), "attention_prefill_128q_f2", 5, 52)?,
-                        256,
-                    ),
-                    (
-                        256,
-                        bp(kv_spv!("attention_prefill_256q_f2"), "attention_prefill_256q_f2", 5, 52)?,
-                        128,
-                    ),
-                    (
-                        512,
-                        bp(kv_spv!("attention_prefill_512q_f2"), "attention_prefill_512q_f2", 5, 52)?,
-                        64,
-                    ),
-                ],
-                AttnQreg::Full => vec![
-                    (
-                        128,
-                        bp(
-                            if pack16 {
-                                kv_spv!("attention_prefill_128q_p16")
-                            } else {
-                                kv_spv!("attention_prefill_128q")
-                            },
-                            "attention_prefill_128q",
-                            5,
-                            52,
-                        )?,
-                        256,
-                    ),
-                    (
-                        256,
-                        bp(
-                            if pack16 {
-                                kv_spv!("attention_prefill_256q_p16")
-                            } else {
-                                kv_spv!("attention_prefill_256q")
-                            },
-                            "attention_prefill_256q",
-                            5,
-                            52,
-                        )?,
-                        128,
-                    ),
-                    (
-                        512,
-                        bp(
-                            if pack16 {
-                                kv_spv!("attention_prefill_512q_p16")
-                            } else {
-                                kv_spv!("attention_prefill_512q")
-                            },
-                            "attention_prefill_512q",
-                            5,
-                            52,
-                        )?,
-                        64,
-                    ),
-                ],
-                AttnQreg::Light if attn16 != AttnSg16::Off => {
-                    let packed = attn16 == AttnSg16::Packed;
-                    let (b256, rows) = if packed {
-                        let spv = kv_spv!("attention_prefill_256ql_p16");
-                        (bp_attn(spv, "attention_prefill_256ql_p16", 5, 52)?, 64)
-                    } else {
-                        (bp_attn(kv_spv!("attention_prefill_256ql"), "attention_prefill_256ql", 5, 52)?, 32)
-                    };
-                    // Not the light 512 build: it reduces over 32 lanes.
-                    let b512 = if packed {
-                        bp_attn(kv_spv!("attention_prefill_512q_p16"), "attention_prefill_512q_p16", 5, 52)?
-                    } else {
-                        bp_attn(kv_spv!("attention_prefill_512q"), "attention_prefill_512q", 5, 52)?
-                    };
-                    vec![(256, b256, rows), (512, b512, 64)]
-                }
-                AttnQreg::Light => vec![
-                    (256, bp(kv_spv!("attention_prefill_256ql"), "attention_prefill_256ql", 5, 52)?, 32),
-                    (512, bp(kv_spv!("attention_prefill_512ql"), "attention_prefill_512ql", 5, 52)?, 16),
-                ],
-            },
-            attention_prefill_256: if shared_max >= PREFILL_256_SHARED {
-                bp(kv_spv!("attention_prefill_256"), "attention_prefill_256", 5, 52)?
-            } else if shared_max >= PREFILL_256_48K_SHARED {
-                bp(kv_spv!("attention_prefill_256_48k"), "attention_prefill_256_48k", 5, 52)?
+            attention_prefill_short: if !has_fp16 {
+                None
             } else {
-                bp(kv_spv!("attention_prefill_256_32k"), "attention_prefill_256_32k", 5, 52)?
+                match qreg {
+                    AttnQreg::Off => None,
+                    _ if has_mixed_dot => Some((
+                        128,
+                        bp(kv_spv!("attention_prefill_128qs_f2"), "attention_prefill_128qs_f2", 5, 52)?,
+                        64,
+                    )),
+                    _ => None,
+                }
+            },
+            attention_prefill_q: if !has_fp16 {
+                vec![]
+            } else {
+                match qreg {
+                    AttnQreg::Off => vec![],
+                    _ if has_mixed_dot => vec![
+                        (
+                            128,
+                            bp(kv_spv!("attention_prefill_128q_f2"), "attention_prefill_128q_f2", 5, 52)?,
+                            256,
+                        ),
+                        (
+                            256,
+                            bp(kv_spv!("attention_prefill_256q_f2"), "attention_prefill_256q_f2", 5, 52)?,
+                            128,
+                        ),
+                        (
+                            512,
+                            bp(kv_spv!("attention_prefill_512q_f2"), "attention_prefill_512q_f2", 5, 52)?,
+                            64,
+                        ),
+                    ],
+                    AttnQreg::Full => vec![
+                        (
+                            128,
+                            bp(
+                                if pack16 {
+                                    kv_spv!("attention_prefill_128q_p16")
+                                } else {
+                                    kv_spv!("attention_prefill_128q")
+                                },
+                                "attention_prefill_128q",
+                                5,
+                                52,
+                            )?,
+                            256,
+                        ),
+                        (
+                            256,
+                            bp(
+                                if pack16 {
+                                    kv_spv!("attention_prefill_256q_p16")
+                                } else {
+                                    kv_spv!("attention_prefill_256q")
+                                },
+                                "attention_prefill_256q",
+                                5,
+                                52,
+                            )?,
+                            128,
+                        ),
+                        (
+                            512,
+                            bp(
+                                if pack16 {
+                                    kv_spv!("attention_prefill_512q_p16")
+                                } else {
+                                    kv_spv!("attention_prefill_512q")
+                                },
+                                "attention_prefill_512q",
+                                5,
+                                52,
+                            )?,
+                            64,
+                        ),
+                    ],
+                    AttnQreg::Light if attn16 != AttnSg16::Off => {
+                        let packed = attn16 == AttnSg16::Packed;
+                        let (b256, rows) = if packed {
+                            let spv = kv_spv!("attention_prefill_256ql_p16");
+                            (bp_attn(spv, "attention_prefill_256ql_p16", 5, 52)?, 64)
+                        } else {
+                            (bp_attn(kv_spv!("attention_prefill_256ql"), "attention_prefill_256ql", 5, 52)?, 32)
+                        };
+                        // Not the light 512 build: it reduces over 32 lanes.
+                        let b512 = if packed {
+                            bp_attn(kv_spv!("attention_prefill_512q_p16"), "attention_prefill_512q_p16", 5, 52)?
+                        } else {
+                            bp_attn(kv_spv!("attention_prefill_512q"), "attention_prefill_512q", 5, 52)?
+                        };
+                        vec![(256, b256, rows), (512, b512, 64)]
+                    }
+                    AttnQreg::Light => vec![
+                        (256, bp(kv_spv!("attention_prefill_256ql"), "attention_prefill_256ql", 5, 52)?, 32),
+                        (512, bp(kv_spv!("attention_prefill_512ql"), "attention_prefill_512ql", 5, 52)?, 16),
+                    ],
+                }
+            },
+            attention_prefill_256: if !has_fp16 {
+                None
+            } else if shared_max >= PREFILL_256_SHARED {
+                Some(bp(kv_spv!("attention_prefill_256"), "attention_prefill_256", 5, 52)?)
+            } else if shared_max >= PREFILL_256_48K_SHARED {
+                Some(bp(kv_spv!("attention_prefill_256_48k"), "attention_prefill_256_48k", 5, 52)?)
+            } else {
+                Some(bp(kv_spv!("attention_prefill_256_32k"), "attention_prefill_256_32k", 5, 52)?)
             },
             attention_prefill_256_rows: if shared_max >= PREFILL_256_48K_SHARED { 64 } else { 32 },
-            attention_prefill_512: if shared_max >= PREFILL_512_SHARED {
+            attention_prefill_512: if has_fp16 && shared_max >= PREFILL_512_SHARED {
                 Some(bp(kv_spv!("attention_prefill_512"), "attention_prefill_512", 5, 52)?)
             } else {
                 None

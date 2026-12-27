@@ -166,12 +166,12 @@ impl<'a> Recorder<'a> {
                 || !out_off.is_multiple_of(4)
                 || !n.is_multiple_of(512)
                 || !out_stride.is_multiple_of(32)
-                || bytes > crate::select::Q8_SCRATCH_BYTES
+                || bytes > self.ctx.q8_scratch_bytes
             {
                 self.rms_norm_groups_io(x, x_off, x_stride, w, w_off, out, out_off, out_stride, n, eps, batch, groups);
                 return;
             }
-            if self.q8_cursor + bytes > crate::select::Q8_SCRATCH_BYTES {
+            if self.q8_cursor + bytes > self.ctx.q8_scratch_bytes {
                 self.barrier();
                 self.q8_cursor = 0;
             }
@@ -269,9 +269,9 @@ impl<'a> Recorder<'a> {
             && w_off.is_multiple_of(4)
             && out_off.is_multiple_of(4)
             && n.is_multiple_of(512)
-            && bytes <= crate::select::Q8_SCRATCH_BYTES
+            && bytes <= self.ctx.q8_scratch_bytes
         {
-            if self.q8_cursor + bytes > crate::select::Q8_SCRATCH_BYTES {
+            if self.q8_cursor + bytes > self.ctx.q8_scratch_bytes {
                 self.barrier();
                 self.q8_cursor = 0;
             }
@@ -1473,16 +1473,11 @@ impl<'a> Recorder<'a> {
     pub fn hc_gate_mix_quant(&mut self, xn: &Buffer, gate: &Buffer, mixed: &Buffer, n: u32, hc: u32, batch: u32) {
         let total = batch as u64 * n as u64;
         let bytes = (total + total / 2).next_multiple_of(256);
-        if crate::select::prefill_q256()
-            || !self.mmq
-            || !self.mmq_prefill
-            || !n.is_multiple_of(32)
-            || bytes > crate::select::Q8_SCRATCH_BYTES
-        {
+        if crate::select::prefill_q256() || !self.mmq || !self.mmq_prefill || !n.is_multiple_of(32) || bytes > self.ctx.q8_scratch_bytes {
             self.hc_gate_mix_batch(xn, gate, mixed, n, hc, batch);
             return;
         }
-        if self.q8_cursor + bytes > crate::select::Q8_SCRATCH_BYTES {
+        if self.q8_cursor + bytes > self.ctx.q8_scratch_bytes {
             self.barrier();
             self.q8_cursor = 0;
         }

@@ -136,14 +136,14 @@ impl<'a> Recorder<'a> {
     pub(crate) fn quantize_q8_mode(&mut self, x: &Buffer, x_off: u64, k: u32, rows: u32, g256: bool) -> Option<u64> {
         let n = rows as u64 * k as u64;
         let bytes = (n + n / 2).next_multiple_of(256);
-        if !self.mmq || !x_off.is_multiple_of(4) || !k.is_multiple_of(32) || bytes > Q8_SCRATCH_BYTES {
+        if !self.mmq || !x_off.is_multiple_of(4) || !k.is_multiple_of(32) || bytes > self.ctx.q8_scratch_bytes {
             return None;
         }
         let key = (x.buf, x_off, k | ((g256 as u32) << 31), rows);
         if let Some(q_off) = self.q8_cache_get(key) {
             return Some(q_off);
         }
-        if self.q8_cursor + bytes > Q8_SCRATCH_BYTES {
+        if self.q8_cursor + bytes > self.ctx.q8_scratch_bytes {
             // Earlier matmuls may still read the region being reused.
             self.barrier();
             self.q8_cursor = 0;
@@ -197,14 +197,14 @@ impl<'a> Recorder<'a> {
         }
         let n = rows as u64 * k as u64;
         let bytes = (n + n / 2).next_multiple_of(256);
-        if bytes > Q8_SCRATCH_BYTES {
+        if bytes > self.ctx.q8_scratch_bytes {
             return None;
         }
         let key = (act.buf, act_off, k, rows);
         if let Some(q_off) = self.q8_cache_get(key) {
             return Some(q_off);
         }
-        if self.q8_cursor + bytes > Q8_SCRATCH_BYTES {
+        if self.q8_cursor + bytes > self.ctx.q8_scratch_bytes {
             self.barrier();
             self.q8_cursor = 0;
         }
@@ -243,7 +243,7 @@ impl<'a> Recorder<'a> {
         }
         let n = rows as u64 * k as u64;
         let bytes = (n + n / 2).next_multiple_of(256);
-        if bytes > Q8_SCRATCH_BYTES {
+        if bytes > self.ctx.q8_scratch_bytes {
             return;
         }
         let key = (x.buf, x_off, k, rows);
@@ -251,7 +251,7 @@ impl<'a> Recorder<'a> {
             return;
         }
         let mut saved = std::mem::take(&mut self.q8_cache);
-        if self.q8_cursor + bytes > Q8_SCRATCH_BYTES {
+        if self.q8_cursor + bytes > self.ctx.q8_scratch_bytes {
             self.barrier();
             self.q8_cursor = 0;
             saved.clear();
@@ -435,7 +435,7 @@ impl<'a> Recorder<'a> {
         let kblocks = k / 32;
         // Small m (e.g. 48-row gate projections, 1024-row KV projections) gives too few
         // workgroups: split the K blocks across workgroup z and sum the partials.
-        let target = crate::select::qmm_splitk_target(kblocks, self.ctx.is_amd_apu());
+        let target = crate::select::qmm_splitk_target(kblocks, self.ctx.is_small_gpu());
         let splits = if gx * gy < target {
             (target / (gx * gy)).min(kblocks / 32).min(32)
         } else {
@@ -565,64 +565,84 @@ impl<'a> Recorder<'a> {
             if self.mmq_prefill && self.qmm_int8(ty, w, w_off, x, x_off, y, y_off, k, m, batch) {
                 return;
             }
-            let p = &self.ctx.pipelines.qmmt[qmmt_index(ty)];
-            let (gx, gy) = (m.div_ceil(QMMT_BM), batch.div_ceil(QMMT_BN));
-            // Small m with large k (e.g. 24-row hyper-connection / router weights) gives only a
-            // few workgroups: split K across workgroup z and sum the partials. On AMD APUs (2-16 CUs),
-            // use smaller thresholds so medium K/V projections do not over-split.
-            let (split_thresh, split_target) = if self.ctx.is_amd_apu() { (16u32, 32u32) } else { (40u32, 160u32) };
-            let splits = if gx * gy < split_thresh {
-                (split_target / (gx * gy)).min(k / 512).min(32)
-            } else {
-                1
-            };
-            let part = batch as u64 * m as u64 * 4;
-            if splits >= 2 && self.scratch_cursor.is_multiple_of(4) && part * splits as u64 <= self.ctx.attn_scratch_bytes {
-                let bytes = part * splits as u64;
-                if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
-                    self.barrier();
-                    self.scratch_cursor = 0;
+            if let Some(p) = self.ctx.pipelines.qmmt.get(qmmt_index(ty)) {
+                let (gx, gy) = (m.div_ceil(QMMT_BM), batch.div_ceil(QMMT_BN));
+                // Small m with large k (e.g. 24-row hyper-connection / router weights) gives only a
+                // few workgroups: split K across workgroup z and sum the partials. On AMD APUs (2-16 CUs),
+                // use smaller thresholds so medium K/V projections do not over-split.
+                let (split_thresh, split_target) = if self.ctx.is_small_gpu() { (16u32, 32u32) } else { (40u32, 160u32) };
+                let splits = if gx * gy < split_thresh {
+                    (split_target / (gx * gy)).min(k / 512).min(32)
+                } else {
+                    1
+                };
+                let part = batch as u64 * m as u64 * 4;
+                if splits >= 2 && self.scratch_cursor.is_multiple_of(4) && part * splits as u64 <= self.ctx.attn_scratch_bytes {
+                    let bytes = part * splits as u64;
+                    if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
+                        self.barrier();
+                        self.scratch_cursor = 0;
+                    }
+                    let s_off = self.scratch_cursor;
+                    self.scratch_cursor += bytes;
+                    let kchunk = k.div_ceil(splits).next_multiple_of(32);
+                    let splits = k.div_ceil(kchunk);
+                    let scratch = self.ctx.attn_scratch;
+                    let pcs = [
+                        off_u32(w_off),
+                        off_u32(x_off),
+                        off_u32(s_off / 4),
+                        k,
+                        m,
+                        ty.row_bytes(k),
+                        batch,
+                        kchunk,
+                        batch * m,
+                    ];
+                    self.dispatch_raw(
+                        p,
+                        &[w.buf, x.buf, scratch, self.ctx.iq_buf],
+                        bytemuck::cast_slice(&pcs),
+                        gx,
+                        gy,
+                        splits,
+                    );
+                    self.dep_barrier();
+                    let n = batch * m;
+                    let pcr = [off_u32(s_off / 4), off_u32(y_off), n, splits];
+                    self.dispatch_raw(
+                        &self.ctx.pipelines.sum_splits,
+                        &[scratch, y.buf],
+                        bytemuck::cast_slice(&pcr),
+                        n.div_ceil(256),
+                        1,
+                        1,
+                    );
+                    return;
                 }
-                let s_off = self.scratch_cursor;
-                self.scratch_cursor += bytes;
-                let kchunk = k.div_ceil(splits).next_multiple_of(32);
-                let splits = k.div_ceil(kchunk);
-                let scratch = self.ctx.attn_scratch;
-                let pcs = [
-                    off_u32(w_off),
-                    off_u32(x_off),
-                    off_u32(s_off / 4),
-                    k,
-                    m,
-                    ty.row_bytes(k),
-                    batch,
-                    kchunk,
-                    batch * m,
-                ];
-                self.dispatch_raw(
-                    p,
-                    &[w.buf, x.buf, scratch, self.ctx.iq_buf],
-                    bytemuck::cast_slice(&pcs),
-                    gx,
-                    gy,
-                    splits,
-                );
-                self.dep_barrier();
-                let n = batch * m;
-                let pcr = [off_u32(s_off / 4), off_u32(y_off), n, splits];
-                self.dispatch_raw(
-                    &self.ctx.pipelines.sum_splits,
-                    &[scratch, y.buf],
-                    bytemuck::cast_slice(&pcr),
-                    n.div_ceil(256),
-                    1,
-                    1,
-                );
+                let pc = [off_u32(w_off), off_u32(x_off), off_u32(y_off), k, m, ty.row_bytes(k), batch, k, 0];
+                self.dispatch_raw(p, &[w.buf, x.buf, y.buf, self.ctx.iq_buf], bytemuck::cast_slice(&pc), gx, gy, 1);
                 return;
             }
-            let pc = [off_u32(w_off), off_u32(x_off), off_u32(y_off), k, m, ty.row_bytes(k), batch, k, 0];
-            self.dispatch_raw(p, &[w.buf, x.buf, y.buf, self.ctx.iq_buf], bytemuck::cast_slice(&pc), gx, gy, 1);
-            return;
+            if qmvm_aligned {
+                let mut t = 0u32;
+                while t < batch {
+                    let nb = (batch - t).min(8);
+                    let pcg = [
+                        off_u32(w_off),
+                        off_u32(x_off) + t * k,
+                        off_u32(y_off) + t * m,
+                        k,
+                        m,
+                        ty.row_bytes(k),
+                        nb,
+                    ];
+                    let p = &self.ctx.pipelines.qmvm[qmmt_index(ty)];
+                    self.dispatch_raw(p, &[w.buf, x.buf, y.buf, self.ctx.iq_buf], bytemuck::cast_slice(&pcg), gx, 1, 1);
+                    t += nb;
+                }
+                return;
+            }
         }
         // Only k not a multiple of 32 (float weights) gets here: one matvec per token. That is `batch` dispatches per
         // matmul: thousands of them in one command buffer hung the GPU in the Qwen3-VL 8B vision encoder (4304-wide

@@ -106,8 +106,53 @@ pub(crate) fn qmv_int8_enabled() -> bool {
     }
 }
 
-/// Device scratch for int8-quantized activations (bump-allocated per recording).
+/// Default device scratch for int8-quantized activations (bump-allocated per recording).
 pub(crate) const Q8_SCRATCH_BYTES: u64 = 64 * 1024 * 1024;
+/// Reduced scratch and staging sizes for low-VRAM (<=4 GiB) GPUs.
+pub(crate) const LOW_VRAM_THRESHOLD: u64 = 4u64 << 30;
+pub(crate) const SMALL_GPU_VRAM_THRESHOLD: u64 = 2u64 << 30;
+pub(crate) const LOW_VRAM_ATTN_SCRATCH_BYTES: u64 = 8 << 20;
+pub(crate) const LOW_VRAM_Q8_SCRATCH_BYTES: u64 = 16 << 20;
+pub(crate) const LOW_VRAM_STAGING_SIZE: u64 = 16 << 20;
+
+/// Whether a GPU has a small reported VRAM budget (<=4 GiB).
+pub(crate) fn is_low_vram(vram_bytes: u64) -> bool {
+    vram_bytes > 0 && vram_bytes <= LOW_VRAM_THRESHOLD
+}
+
+/// Whether split-K heuristics should use smaller targets (AMD APUs or <=2 GiB discrete GPUs).
+pub(crate) fn is_small_gpu(amd_apu: bool, vram_bytes: u64) -> bool {
+    amd_apu || (vram_bytes > 0 && vram_bytes <= SMALL_GPU_VRAM_THRESHOLD)
+}
+
+/// Split-K attention scratch buffer size in bytes.
+pub(crate) fn attn_scratch_bytes(vram_bytes: u64, light: bool) -> u64 {
+    if light || is_low_vram(vram_bytes) {
+        LOW_VRAM_ATTN_SCRATCH_BYTES
+    } else {
+        crate::context::ATTN_SCRATCH_BYTES
+    }
+}
+
+/// Int8 activation scratch buffer size in bytes.
+pub(crate) fn q8_scratch_bytes(vram_bytes: u64) -> u64 {
+    if is_low_vram(vram_bytes) {
+        LOW_VRAM_Q8_SCRATCH_BYTES
+    } else {
+        Q8_SCRATCH_BYTES
+    }
+}
+
+/// Host staging buffer size in bytes.
+pub(crate) fn staging_size(vram_bytes: u64, discrete: bool, light: bool) -> u64 {
+    if light {
+        8 << 20
+    } else if !discrete || is_low_vram(vram_bytes) {
+        LOW_VRAM_STAGING_SIZE
+    } else {
+        crate::context::STAGING_SIZE
+    }
+}
 
 /// Whether batched (prefill) matmuls of this weight format use a tiled kernel. Formats without
 /// one fall back to a per-token matvec loop, so callers should keep prefill chunks small.
@@ -325,5 +370,32 @@ mod tests {
         assert!(super::use_mmq_prefill_default(0x1002, false, false));
         assert!(super::use_mmq_prefill_default(0x8086, true, false));
         assert!(super::use_mmq_prefill_default(0x10de, false, true));
+    }
+
+    #[test]
+    fn low_vram_scratch_and_small_gpu_thresholds() {
+        let two_gb = 2u64 << 30;
+        let four_gb = 4u64 << 30;
+        let twelve_gb = 12u64 << 30;
+        assert_eq!(super::attn_scratch_bytes(two_gb, false), 8 << 20);
+        assert_eq!(super::attn_scratch_bytes(four_gb, false), 8 << 20);
+        assert_eq!(super::attn_scratch_bytes(twelve_gb, false), crate::context::ATTN_SCRATCH_BYTES);
+        assert_eq!(super::attn_scratch_bytes(twelve_gb, true), 8 << 20);
+
+        assert_eq!(super::q8_scratch_bytes(two_gb), 16 << 20);
+        assert_eq!(super::q8_scratch_bytes(four_gb), 16 << 20);
+        assert_eq!(super::q8_scratch_bytes(twelve_gb), super::Q8_SCRATCH_BYTES);
+
+        assert_eq!(super::staging_size(two_gb, true, false), 16 << 20);
+        assert_eq!(super::staging_size(four_gb, true, false), 16 << 20);
+        assert_eq!(super::staging_size(twelve_gb, false, false), 16 << 20);
+        assert_eq!(super::staging_size(twelve_gb, true, false), crate::context::STAGING_SIZE);
+        assert_eq!(super::staging_size(twelve_gb, true, true), 8 << 20);
+
+        assert!(super::is_small_gpu(true, twelve_gb));
+        assert!(super::is_small_gpu(false, two_gb));
+        assert!(!super::is_small_gpu(false, four_gb));
+        assert!(!super::is_small_gpu(false, twelve_gb));
+        assert!(!super::is_small_gpu(false, 0));
     }
 }

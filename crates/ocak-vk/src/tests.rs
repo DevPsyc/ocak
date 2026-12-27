@@ -3880,7 +3880,7 @@ fn vk_rms_norm_quant_matches_plain() {
             ctx: c.clone(),
             buf: c.q8_scratch,
             mem: ash::vk::DeviceMemory::null(),
-            size: crate::select::Q8_SCRATCH_BYTES,
+            size: c.q8_scratch_bytes,
         });
         let total = (batch * stride) as u64;
         let qbytes = (total + total / 2).next_multiple_of(256);
@@ -3972,7 +3972,7 @@ fn vk_add_rms_norm_quant_matches_plain() {
             ctx: c.clone(),
             buf: c.q8_scratch,
             mem: ash::vk::DeviceMemory::null(),
-            size: crate::select::Q8_SCRATCH_BYTES,
+            size: c.q8_scratch_bytes,
         });
         let total = (batch * n) as u64;
         let qbytes = (total + total / 2).next_multiple_of(256);

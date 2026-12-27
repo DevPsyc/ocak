@@ -995,7 +995,7 @@ fn gemma4_template_renders_native_tool_turns() {
     assert!(!prompt.trim_end().ends_with("<turn|>"), "{prompt}");
 }
 
-fn tiny_gguf(path: &std::path::Path) {
+fn tiny_gguf_arch(path: &std::path::Path, arch: &str) {
     let mut b = b"GGUF".to_vec();
     b.extend_from_slice(&3u32.to_le_bytes());
     b.extend_from_slice(&0u64.to_le_bytes()); // tensors
@@ -1003,9 +1003,13 @@ fn tiny_gguf(path: &std::path::Path) {
     b.extend_from_slice(&20u64.to_le_bytes());
     b.extend_from_slice(b"general.architecture");
     b.extend_from_slice(&8u32.to_le_bytes());
-    b.extend_from_slice(&5u64.to_le_bytes());
-    b.extend_from_slice(b"llama");
+    b.extend_from_slice(&(arch.len() as u64).to_le_bytes());
+    b.extend_from_slice(arch.as_bytes());
     std::fs::write(path, b).unwrap();
+}
+
+fn tiny_gguf(path: &std::path::Path) {
+    tiny_gguf_arch(path, "llama");
 }
 
 #[tokio::test]
@@ -1492,4 +1496,26 @@ async fn prompts_render_with_the_template_of_the_requested_model() {
         (state.max_ctx_of("model-a"), state.max_ctx_of("model-b"), state.max_ctx_of("nope")),
         (4096, 131072, 0)
     );
+}
+
+#[tokio::test]
+async fn speech_refuses_a_model_that_does_not_speak() {
+    let dir = std::env::temp_dir().join(format!("ocak-speech-model-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf_arch(&dir.join("kokoro.gguf"), "kokoro");
+    tiny_gguf(&dir.join("chat.gguf"));
+    let state = AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    });
+    let app = build_router(state);
+    // A chat model requested on the speech endpoint is refused instead of speaking with another model.
+    let (status, body) = call(&app, "POST", "/v1/audio/speech", Some(json!({"model": "chat", "input": "Hi"}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("not a text-to-speech model"), "{body}");
+    // OpenAI's name still means the speech model (the fake model then fails to load on its own path).
+    let (status, body) = call(&app, "POST", "/v1/audio/speech", Some(json!({"model": "tts-1", "input": "Hi"}))).await;
+    assert_ne!(status, StatusCode::BAD_REQUEST, "{body}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

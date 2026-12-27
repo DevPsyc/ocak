@@ -32,17 +32,26 @@ pub(crate) struct SpeechRequest {
     stream_format: Option<String>,
 }
 
-/// The requested text-to-speech model, or the first one: OpenAI's names (`tts-1`) mean any.
-fn tts_model(st: &AppState, name: Option<&str>) -> Option<CatalogEntry> {
-    name.and_then(|m| st.find_model(m))
-        .filter(|e| e.is_tts())
-        .or_else(|| st.catalog().iter().find(|e| e.is_tts()).cloned())
-}
-
 const NO_MODEL: &str = "no text-to-speech model in the models directories; Ocak speaks with Kokoro (ggml-org/Kokoro-82M-GGUF)";
 
+/// The requested text-to-speech model, or the first one: OpenAI's names (`tts-1`) mean any. A model that is in the
+/// catalog but is not a text-to-speech model is refused instead of speaking with another one.
+fn tts_model(st: &AppState, name: Option<&str>) -> Result<CatalogEntry, (StatusCode, String)> {
+    if let Some(found) = name.and_then(|m| st.find_model(m)) {
+        if found.is_tts() {
+            return Ok(found);
+        }
+        return Err((StatusCode::BAD_REQUEST, format!("`{}` is not a text-to-speech model", found.id)));
+    }
+    st.catalog()
+        .iter()
+        .find(|e| e.is_tts())
+        .cloned()
+        .ok_or_else(|| (StatusCode::NOT_FOUND, NO_MODEL.to_string()))
+}
+
 pub(crate) async fn audio_voices(State(st): State<Arc<AppState>>) -> Response {
-    let Some(entry) = tts_model(&st, None) else {
+    let Ok(entry) = tts_model(&st, None) else {
         return Json(json!({ "voices": [] })).into_response();
     };
     let names = tokio::task::spawn_blocking(move || list_voices(&entry.path))
@@ -55,8 +64,9 @@ pub(crate) async fn audio_voices(State(st): State<Arc<AppState>>) -> Response {
 pub(crate) async fn audio_speech(State(st): State<Arc<AppState>>, Json(req): Json<SpeechRequest>) -> Response {
     st.requests_total.fetch_add(1, Ordering::Relaxed);
     let bad = |m: String| oai_error(StatusCode::BAD_REQUEST, m);
-    let Some(entry) = tts_model(&st, req.model.as_deref()) else {
-        return oai_error(StatusCode::NOT_FOUND, NO_MODEL);
+    let entry = match tts_model(&st, req.model.as_deref()) {
+        Ok(entry) => entry,
+        Err((code, msg)) => return oai_error(code, msg),
     };
     if req.input.trim().is_empty() {
         return bad("`input` is empty".into());

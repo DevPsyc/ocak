@@ -1143,6 +1143,23 @@ fn fuzz(seed: u64, iters: u64, verbose: bool) {
 }
 
 #[test]
+fn models_without_layers_are_refused() {
+    let run_with = |blocks, nextn| {
+        let m = Model::tiny().set("llama.block_count", Kv::U32(blocks));
+        let m = m.set("llama.nextn_predict_layers", Kv::U32(nextn));
+        run(&m.bytes(), "abc", BackendKind::CpuAvx2)
+    };
+    assert!(run_with(2, 1).is_ok());
+    for (blocks, nextn) in [(0, 0), (2, 2), (2, 3)] {
+        let r = run_with(blocks, nextn);
+        assert!(
+            r.as_ref().is_err_and(|e| e.starts_with("load: ") && e.contains("block_count")),
+            "{blocks} {nextn}: {r:?}"
+        );
+    }
+}
+
+#[test]
 fn broken_models_fail_cleanly() {
     fuzz(0, 150, false);
 }

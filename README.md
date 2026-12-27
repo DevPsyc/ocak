@@ -6,11 +6,10 @@ CUDA, ROCm or llama.cpp needed to build or run — with an optional **HIP** back
 CPU fallback. It serves OpenAI- and Anthropic-compatible APIs, so tools like the OpenAI SDKs,
 Open WebUI or Claude Code can use local models directly.
 
-It is developed on, and tuned for, a consumer AMD desktop (Ryzen 5 5600, Radeon RX 6700 XT
-12 GB, Linux / Mesa RADV), and has also been verified on AMD RDNA2/3/4 (RX 6900 XT 16 GB,
-RX 7600 XT 16 GB, RX 9060 XT 16 GB), Intel Iris Xe (Linux / Mesa ANV), and NVIDIA (RTX 3080 Ti,
-RTX 5060) on Linux and Windows 11. It runs models from 1.7B to 95B parameters, including
-Mixture-of-Experts models larger than the card's VRAM.
+It runs on ordinary graphics cards from AMD, NVIDIA and Intel, on Linux and Windows: tested on AMD RDNA2,
+RDNA3 and RDNA4 (RX 6700 XT, 6900 XT, 7600 XT, 9060 XT), NVIDIA (GTX 750 Ti, RTX 3080 Ti, RTX 5060) and
+Intel Iris Xe. It runs models from 0.6B to 95B parameters, including Mixture-of-Experts models larger than
+the card's VRAM.
 
 ## Demo
 

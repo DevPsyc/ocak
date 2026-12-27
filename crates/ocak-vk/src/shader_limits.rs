@@ -73,11 +73,10 @@ fn limits(name: &str, spv: &[u8]) -> Limits {
 fn is_fp16_gated(base: &str) -> bool {
     base.starts_with("qmmt_")
         || base.starts_with("qmmg_")
-        || base.starts_with("attention_prefill_")
         || base.starts_with("attn_sparse")
-        || base.starts_with("inkling_attn_prefill")
-        || base == "mla_attn_prefill_f2"
-        || base.starts_with("mla_mha_prefill")
+        || base.starts_with("attention_prefill_cm")
+        || base.ends_with("_f2")
+        || base.ends_with("_p16")
 }
 
 #[test]

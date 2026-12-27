@@ -7,6 +7,10 @@ pub struct Presets {
     pub models: BTreeMap<String, BTreeMap<String, String>>,
 }
 
+fn before_comment(s: &str) -> &str {
+    s.split([';', '#']).next().unwrap_or_default().trim()
+}
+
 impl Presets {
     pub fn parse(text: &str) -> Self {
         let mut p = Presets::default();
@@ -16,7 +20,9 @@ impl Presets {
             if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
                 continue;
             }
-            if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            // A comment may follow a section header or a value, as in llama.cpp.
+            let header = line.strip_prefix('[').and_then(|l| l.split_once(']'));
+            if let Some((name, _)) = header.filter(|(_, rest)| before_comment(rest).is_empty()) {
                 cur = Some(name.trim().to_string());
                 if name.trim() != "*" {
                     p.models.entry(name.trim().to_string()).or_default();
@@ -24,7 +30,7 @@ impl Presets {
                 continue;
             }
             if let (Some(sec), Some((k, v))) = (&cur, line.split_once('=')) {
-                let (k, v) = (k.trim().to_string(), v.trim().to_string());
+                let (k, v) = (k.trim().to_string(), before_comment(v).to_string());
                 if sec == "*" {
                     p.defaults.insert(k, v);
                 } else {
@@ -61,6 +67,16 @@ impl Presets {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn strips_inline_comments() {
+        let p = Presets::parse(
+            "[*] ; all\nc = 4096 # tokens\n[Xing] ; note [1]\ndraft-model = a=b.gguf   ; id or path\nn = 5;x\n[a#1]\nc = 1\n",
+        );
+        assert_eq!(p.defaults["c"], "4096");
+        assert_eq!(p.models["Xing"]["draft-model"], "a=b.gguf");
+        assert_eq!(p.models["Xing"]["n"], "5");
+        assert_eq!(p.models["a#1"]["c"], "1");
+    }
     #[test]
     fn merges_defaults() {
         let p = Presets::parse("version = 1\n[*]\nc = 65536\nfa = 1\n; note\n[Xing]\nc = 131072\nn-cpu-moe = 10\n");

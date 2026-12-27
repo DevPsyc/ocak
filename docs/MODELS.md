@@ -1,6 +1,6 @@
 # Supported models
 
-The 49 architectures Ocak runs natively, by the `general.architecture` name in the GGUF file, with the models each was made for and
+The 50 architectures Ocak runs natively, by the `general.architecture` name in the GGUF file, with the models each was made for and
 notes on its features, backends and limits. The short list is in the [README](../README.md#supported-models); speeds are in
 [BENCHMARKS.md](BENCHMARKS.md).
 
@@ -24,6 +24,7 @@ notes on its features, backends and limits. The short list is in the [README](..
 | `phi3` | Phi-3 / Phi-3.5 mini, Phi-4 (14B), Phi-4-mini | fused QKV and gate/up, LongRoPE |
 | `granite` | IBM Granite 4.2 (3B, 8B; 30B untested), 4.1, 4.0 (350M, 1B, Micro), 3.x | dense, with constants for embeddings, residuals, attention and logits; tool calls; 4.2 answers with thinking on or off. Q4_K_M on an RX 6700 XT: 4.2 3B about 140 tok/s, 8B about 67 tok/s; Vulkan, HIP and CPU |
 | `granitemoe` | IBM Granite 3.0 / 3.1 1B-A400M (32 experts, 8 used), 3B-A800M (untested) | the same with softmax-routed experts; Vulkan, HIP and CPU |
+| `granitehybrid` | IBM Granite 4.0-H: 350M, Tiny (7B-A1B, 64 experts, 6 used); 1B, Micro and Small (32B-A9B) untested | Mamba2 with a few attention layers without positions, gated FFNs, dense or with routed and shared experts; tool calls, prefix reuse, concurrent requests decoded as one batch. H-Tiny Q4_K_M (3.9 GiB) on an RX 6700 XT: about 4060 / 190 tok/s; Vulkan and CPU (HIP falls back to Vulkan). On the CPU a prompt runs token by token |
 | `olmo2` | OLMo 2 0425 1B (and larger) | no pre-norms, whole-vector QK-norm; Vulkan, HIP and CPU |
 | `gemma2` | Gemma 2 2B / 9B (27B not supported) | attention and final logit soft-caps, local/global alternation; Vulkan, HIP and CPU |
 | `llama`, `qwen2`, `qwen3` | MiniCPM5, Llama, Qwen2, Qwen3 (0.6B-32B dense) | dense GQA, QK-norm; Qwen3-Embedding works on `/v1/embeddings`, Qwen3-Reranker (GGUFs with `cls.output`) on `/v1/rerank` |

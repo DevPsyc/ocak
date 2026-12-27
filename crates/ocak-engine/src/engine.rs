@@ -458,7 +458,7 @@ impl NativeEngine {
                 None => eprintln!("ocak: LongRoPE factors kept for the requested context (model file shared)"),
             }
         }
-        let mut exec: Box<dyn Executor> = if cfg.arch.starts_with("nemotron_h") {
+        let mut exec: Box<dyn Executor> = if crate::nemotron_h_exec::is_nemotron_h(&cfg.arch) {
             match opts.backend {
                 #[cfg(feature = "vulkan")]
                 BackendKind::Vulkan => match crate::nemotron_h_vk::NemotronHVkExec::new(Arc::clone(&g), max_ctx) {

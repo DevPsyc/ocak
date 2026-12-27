@@ -9,6 +9,10 @@
 //!   shared expert.
 //! - otherwise Mamba2: `ssm_in` -> `z | xBC | dt`, causal conv (+ bias, SiLU) on `xBC`, a selective scan with one scalar
 //!   decay per head, `y = (scan + D x) * silu(z)`, RMS norm per group of `d_inner / n_group`, `ssm_out`.
+//!
+//! IBM Granite 4.0-H (`granitehybrid`, llama.cpp `granite-hybrid.cpp`) runs here too. One of its blocks is two of these: a
+//! mixer (Mamba2 or attention) and an FFN, which has a SiLU gate and, with experts, a softmax router. `GraniteScales`
+//! go into the weights' scales, the norms and the embedding.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -49,10 +53,62 @@ pub struct NemotronHCfg {
     pub ssm_n_head: usize,
     pub ssm_n_group: usize,
     pub eps: f32,
+    /// Epsilon of the norm inside a Mamba2 op.
+    pub ssm_eps: f32,
     pub n_ctx: usize,
+    /// Granite: two ops per block of the file, FFNs with a SiLU gate, softmax router.
+    pub granite: bool,
+    pub embd_scale: f32,
+    /// Extra scale of the queries, on top of `1 / sqrt(head_dim)`.
+    pub query_scale: f32,
+    pub logit_scale: f32,
+}
+
+/// The architectures `NemotronHCfg` reads.
+pub fn is_nemotron_h(arch: &str) -> bool {
+    arch.starts_with("nemotron_h") || arch == "granitehybrid"
 }
 
 impl NemotronHCfg {
+    /// Name of tensor `s` of op `i`.
+    pub fn tensor_name(&self, i: usize, s: &str) -> String {
+        format!("blk.{}.{s}", if self.granite { i / 2 } else { i })
+    }
+
+    pub fn norm_name(&self, i: usize) -> String {
+        self.tensor_name(
+            i,
+            if self.granite && i % 2 == 1 {
+                "ffn_norm.weight"
+            } else {
+                "attn_norm.weight"
+            },
+        )
+    }
+
+    /// Op `i` has routed experts.
+    pub fn is_moe(&self, g: &GgufFile, i: usize) -> bool {
+        self.kinds[i] == NhKind::Ffn && g.tensor(&self.tensor_name(i, "ffn_gate_inp.weight")).is_some()
+    }
+
+    /// The final norm, with the logit scale: the head is linear.
+    pub fn output_norm(&self, g: &GgufFile) -> Result<Vec<f32>, EngineError> {
+        let mut w = req_f32(g, "output_norm.weight")?;
+        w.iter_mut().for_each(|v| *v *= self.logit_scale);
+        Ok(w)
+    }
+
+    /// `weight_scales`, with the attention scale on the queries.
+    pub(crate) fn weight_scales(&self, g: &GgufFile) -> Result<HashMap<String, f32>, EngineError> {
+        let mut m = weight_scales(g)?;
+        if self.query_scale != 1.0 {
+            for i in (0..self.n_layer).filter(|&i| self.kinds[i] == NhKind::Attn) {
+                *m.entry(self.tensor_name(i, "attn_q.weight")).or_insert(1.0) *= self.query_scale;
+            }
+        }
+        Ok(m)
+    }
+
     pub fn from_gguf(g: &GgufFile) -> Result<Self, EngineError> {
         let arch = g
             .architecture()
@@ -86,11 +142,25 @@ impl NemotronHCfg {
                 vec![g.arch_u64(k).map(|v| v as usize).unwrap_or(0); n_layer]
             }
         };
-        let head_count_kv = int_arr("attention.head_count_kv");
-        let n_ff = int_arr("feed_forward_length");
+        let mut head_count_kv = int_arr("attention.head_count_kv");
+        let mut n_ff = int_arr("feed_forward_length");
         if head_count_kv.len() != n_layer || n_ff.len() != n_layer {
             return Err(EngineError::Unsupported(format!("{arch}: per-layer array length mismatch")));
         }
+        let granite = arch == "granitehybrid";
+        let n_layer = if granite {
+            if g.arch_bool("rope.scaling.finetuned") != Some(false) {
+                return Err(EngineError::Unsupported(format!("{arch}: attention with positions")));
+            }
+            head_count_kv = head_count_kv.iter().flat_map(|&kv| [kv, 0]).collect();
+            n_ff = n_ff.iter().flat_map(|&ff| [0, ff]).collect();
+            if n_ff.iter().skip(1).step_by(2).any(|&ff| ff == 0) {
+                return Err(EngineError::Unsupported(format!("{arch}: missing {arch}.feed_forward_length")));
+            }
+            2 * n_layer
+        } else {
+            n_layer
+        };
         let kinds: Vec<NhKind> = (0..n_layer)
             .map(|i| {
                 if head_count_kv[i] > 0 {
@@ -146,6 +216,36 @@ impl NemotronHCfg {
         }
         let eps = g.arch_f64("attention.layer_norm_rms_epsilon").unwrap_or(1e-5) as f32;
         let n_ctx = g.arch_u64("context_length").unwrap_or(4096) as usize;
+        let s = if granite {
+            crate::config::GraniteScales::read(g, eps, head_dim)?
+        } else {
+            crate::config::GraniteScales {
+                embd: 1.0,
+                eps,
+                logit: 1.0,
+                query_key: 1.0,
+            }
+        };
+        if granite {
+            // The executors size their buffers by the metadata.
+            for t in g.tensors.iter().filter(|t| t.name.starts_with("blk.")) {
+                let want = match t.name.split('.').nth(2).unwrap_or("") {
+                    "ffn_gate" | "ffn_up" | "ffn_gate_exps" | "ffn_up_exps" => [n_embd, n_ff[1]],
+                    "ffn_down" | "ffn_down_exps" => [n_ff[1], n_embd],
+                    "ffn_gate_shexp" | "ffn_up_shexp" => [n_embd, n_ff_shexp],
+                    "ffn_down_shexp" => [n_ff_shexp, n_embd],
+                    "ffn_gate_inp" => [n_embd, n_expert],
+                    _ => continue,
+                };
+                let experts = if t.name.contains("_exps.") { n_expert } else { 1 };
+                if [t.ne[0], t.ne[1], t.ne[2].max(1)] != [want[0] as u64, want[1] as u64, experts as u64] {
+                    return Err(EngineError::Unsupported(format!("{arch}: {} has the shape {:?}", t.name, t.ne)));
+                }
+            }
+            if n_ff.iter().skip(1).step_by(2).any(|&ff| ff != n_ff[1]) {
+                return Err(EngineError::Unsupported(format!("{arch}: blocks with different FFN widths")));
+            }
+        }
         Ok(Self {
             arch,
             n_layer,
@@ -167,8 +267,13 @@ impl NemotronHCfg {
             ssm_d_state,
             ssm_n_head,
             ssm_n_group,
-            eps,
+            eps: s.eps,
+            ssm_eps: eps,
             n_ctx,
+            granite,
+            embd_scale: s.embd,
+            query_scale: s.query_key * s.query_key,
+            logit_scale: s.logit,
         })
     }
 
@@ -244,6 +349,55 @@ fn req_f32(g: &GgufFile, name: &str) -> Result<Vec<f32>, EngineError> {
     Ok(g.tensor_to_f32(&t))
 }
 
+/// Softmax router: the `n_used` largest logits, their weights renormalized.
+fn softmax_top(logits: &[f32], n_used: usize, scale: f32) -> (Vec<u32>, Vec<f32>) {
+    let mut order: Vec<usize> = (0..logits.len()).collect();
+    order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
+    order.truncate(n_used);
+    let max = order.first().map_or(0.0, |&e| logits[e]);
+    let p: Vec<f32> = order.iter().map(|&e| (logits[e] - max).exp()).collect();
+    let sum: f32 = p.iter().sum();
+    (
+        order.iter().map(|&e| e as u32).collect(),
+        p.iter().map(|p| p / sum * scale).collect(),
+    )
+}
+
+/// Routed experts with a SiLU gate for the tokens of `x`: `out[t] = sum_k ws[t,k] * down_e(silu(gate_e(x[t])) * up_e(x[t]))`
+/// with `e = ids[t,k]`. `tensors`: gate, up, down.
+pub(crate) fn gated_experts(g: &GgufFile, tensors: [&TensorInfo; 3], ids: &[u32], ws: &[f32], x: &[f32], n_used: usize) -> Vec<f32> {
+    let [gate, up, down] = tensors;
+    let (din, nf, dout) = (up.ne[0] as usize, up.ne[1] as usize, down.ne[1] as usize);
+    let n_exp = up.ne[2].max(1) as usize;
+    let mut uses: Vec<Vec<usize>> = vec![Vec::new(); n_exp];
+    for (k, &e) in ids.iter().enumerate() {
+        if let Some(u) = uses.get_mut(e as usize) {
+            u.push(k);
+        }
+    }
+    let active: Vec<(usize, usize)> = (0..n_exp).flat_map(|e| uses[e].iter().map(move |&k| (e, k))).collect();
+    let row = |ti: &TensorInfo, e: usize| {
+        let d = g.tensor_data(ti);
+        let n = d.len() / n_exp;
+        &d[e * n..(e + 1) * n]
+    };
+    let mut parts = vec![0.0f32; active.len() * dout];
+    parts.par_chunks_mut(dout).zip(&active).for_each(|(y, &(e, k))| {
+        let xt = &x[k / n_used * din..(k / n_used + 1) * din];
+        let (mut gv, mut uv, mut a) = (vec![0.0f32; nf], vec![0.0f32; nf], vec![0.0f32; nf]);
+        ocak_cpu::gemv::gemv_serial(gate.ty, row(gate, e), xt, &mut gv, din, nf);
+        ocak_cpu::gemv::gemv_serial(up.ty, row(up, e), xt, &mut uv, din, nf);
+        ops::swiglu(&gv, &uv, &mut a);
+        ocak_cpu::gemv::gemv_serial(down.ty, row(down, e), &a, y, nf, dout);
+    });
+    let mut out = vec![0.0f32; ids.len() / n_used * dout];
+    for (y, &(_, k)) in parts.chunks(dout).zip(&active) {
+        let t = k / n_used;
+        ops::axpy_f32(&mut out[t * dout..(t + 1) * dout], y, ws[k]);
+    }
+    out
+}
+
 #[allow(clippy::large_enum_variant)]
 enum CpuOp {
     Mamba {
@@ -266,6 +420,7 @@ enum CpuOp {
         idx: usize,
     },
     Dense {
+        gate: Option<TensorInfo>,
         up: TensorInfo,
         down: TensorInfo,
     },
@@ -274,8 +429,10 @@ enum CpuOp {
         exp_probs_b: Option<Vec<f32>>,
         latent_down: Option<TensorInfo>,
         latent_up: Option<TensorInfo>,
+        gate_exps: Option<TensorInfo>,
         up_exps: TensorInfo,
         down_exps: TensorInfo,
+        gate_shexp: Option<TensorInfo>,
         up_shexp: Option<TensorInfo>,
         down_shexp: Option<TensorInfo>,
     },
@@ -320,11 +477,12 @@ impl NemotronHCpuExec {
         let max_ctx = max_ctx.min(cfg.n_ctx).max(1);
         let tok_embd = req_t(&g, "token_embd.weight")?;
         let output = g.tensor("output.weight").cloned().unwrap_or_else(|| tok_embd.clone());
-        let output_norm = req_f32(&g, "output_norm.weight")?;
+        let output_norm = cfg.output_norm(&g)?;
         let mut layers = Vec::with_capacity(cfg.n_layer);
         let (mut n_mamba, mut n_attn) = (0usize, 0usize);
         for i in 0..cfg.n_layer {
-            let p = |s: &str| format!("blk.{i}.{s}");
+            let p = |s: &str| cfg.tensor_name(i, s);
+            let gate = |s: &str| if cfg.granite { req_t(&g, &p(s)).map(Some) } else { Ok(None) };
             let op = match cfg.kinds[i] {
                 NhKind::Mamba => {
                     let conv_b = match g.tensor(&p("ssm_conv1d.bias")) {
@@ -358,19 +516,22 @@ impl NemotronHCpuExec {
                     op
                 }
                 NhKind::Ffn => {
-                    if g.tensor(&p("ffn_gate_inp.weight")).is_some() {
+                    if cfg.is_moe(&g, i) {
                         CpuOp::Moe {
                             gate_inp: req_t(&g, &p("ffn_gate_inp.weight"))?,
                             exp_probs_b: g.tensor(&p("exp_probs_b.bias")).map(|t| g.tensor_to_f32(t)),
                             latent_down: g.tensor(&p("ffn_latent_down.weight")).cloned(),
                             latent_up: g.tensor(&p("ffn_latent_up.weight")).cloned(),
+                            gate_exps: gate("ffn_gate_exps.weight")?,
                             up_exps: req_t(&g, &p("ffn_up_exps.weight"))?,
                             down_exps: req_t(&g, &p("ffn_down_exps.weight"))?,
+                            gate_shexp: g.tensor(&p("ffn_gate_shexp.weight")).filter(|_| cfg.granite).cloned(),
                             up_shexp: g.tensor(&p("ffn_up_shexp.weight")).cloned(),
                             down_shexp: g.tensor(&p("ffn_down_shexp.weight")).cloned(),
                         }
                     } else {
                         CpuOp::Dense {
+                            gate: gate("ffn_gate.weight")?,
                             up: req_t(&g, &p("ffn_up.weight"))?,
                             down: req_t(&g, &p("ffn_down.weight"))?,
                         }
@@ -378,7 +539,7 @@ impl NemotronHCpuExec {
                 }
             };
             layers.push(CpuLayer {
-                norm: req_f32(&g, &p("attn_norm.weight"))?,
+                norm: req_f32(&g, &cfg.norm_name(i))?,
                 op,
             });
         }
@@ -399,7 +560,7 @@ impl NemotronHCpuExec {
                 v: vec![0.0; max_ctx * nkv * cfg.head_dim],
             })
             .collect();
-        let scales = weight_scales(&g)?;
+        let scales = cfg.weight_scales(&g)?;
         Ok(Self {
             g,
             scales,
@@ -420,6 +581,29 @@ impl NemotronHCpuExec {
         gemv(ti.ty, self.g.tensor_data(ti), x, y, ti.n_cols(), ti.n_rows());
         if let Some(&s) = self.scales.get(&ti.name) {
             y.iter_mut().for_each(|v| *v *= s);
+        }
+    }
+
+    /// The FFN's hidden values: `silu(gate) * up` with a gate, else `relu(up)^2`.
+    fn ffn_act(&self, gate: Option<&TensorInfo>, up: &TensorInfo, x: &[f32]) -> Vec<f32> {
+        let mut u = vec![0.0f32; up.n_rows()];
+        self.mv(up, x, &mut u);
+        let Some(gate) = gate else {
+            u.iter_mut().for_each(|v| *v = relu2(*v));
+            return u;
+        };
+        let (mut gv, mut out) = (vec![0.0f32; u.len()], vec![0.0f32; u.len()]);
+        self.mv(gate, x, &mut gv);
+        ops::swiglu(&gv, &u, &mut out);
+        out
+    }
+
+    fn add_shared(&self, gate: &Option<TensorInfo>, up: &Option<TensorInfo>, down: &Option<TensorInfo>, x: &[f32], out: &mut [f32]) {
+        if let (Some(us), Some(ds)) = (up, down) {
+            let su = self.ffn_act(gate.as_ref(), us, x);
+            let mut sd = vec![0.0f32; out.len()];
+            self.mv(ds, &su, &mut sd);
+            ops::add(out, &sd);
         }
     }
 
@@ -502,7 +686,7 @@ impl NemotronHCpuExec {
         let mut normed = vec![0.0f32; di];
         for gi in 0..ng {
             let r = gi * gs..(gi + 1) * gs;
-            ops::rms_norm(&y[r.clone()], &norm[r.clone()], &mut normed[r], c.eps);
+            ops::rms_norm(&y[r.clone()], &norm[r.clone()], &mut normed[r], c.ssm_eps);
         }
         self.mv(ssm_out, &normed, out);
     }
@@ -532,6 +716,7 @@ impl Executor for NemotronHCpuExec {
             let rb = self.tok_embd.ty.row_bytes(ne).unwrap_or(0);
             let r = token as usize;
             dequantize_row(self.tok_embd.ty, &data[r * rb..(r + 1) * rb], &mut x, ne);
+            x.iter_mut().for_each(|v| *v *= self.cfg.embd_scale);
         }
         let mut cur = vec![0.0f32; ne];
         let mut upd = vec![0.0f32; ne];
@@ -582,10 +767,8 @@ impl Executor for NemotronHCpuExec {
                     }
                     self.mv(wo, &att, &mut upd);
                 }
-                CpuOp::Dense { up, down } => {
-                    let mut u = vec![0.0f32; up.n_rows()];
-                    self.mv(up, &cur, &mut u);
-                    u.iter_mut().for_each(|v| *v = relu2(*v));
+                CpuOp::Dense { gate, up, down } => {
+                    let u = self.ffn_act(gate.as_ref(), up, &cur);
                     self.mv(down, &u, &mut upd);
                 }
                 CpuOp::Moe {
@@ -593,8 +776,10 @@ impl Executor for NemotronHCpuExec {
                     exp_probs_b,
                     latent_down,
                     latent_up,
+                    gate_exps,
                     up_exps,
                     down_exps,
+                    gate_shexp,
                     up_shexp,
                     down_shexp,
                 } => {
@@ -602,6 +787,13 @@ impl Executor for NemotronHCpuExec {
                     let n_exp = gate_inp.n_rows();
                     let mut logits = vec![0.0f32; n_exp];
                     self.mv(gate_inp, &cur, &mut logits);
+                    if let Some(gate) = gate_exps {
+                        let (ids, ws) = softmax_top(&logits, c.n_used, c.exp_scale);
+                        upd.copy_from_slice(&gated_experts(&self.g, [gate, up_exps, down_exps], &ids, &ws, &cur, c.n_used));
+                        self.add_shared(gate_shexp, up_shexp, down_shexp, &cur, &mut upd);
+                        ops::add(&mut x, &upd);
+                        continue;
+                    }
                     let probs: Vec<f32> = logits.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect();
                     let mut order: Vec<(usize, f32)> = (0..n_exp)
                         .map(|e| (e, probs[e] + exp_probs_b.as_ref().map_or(0.0, |b| b[e])))
@@ -658,14 +850,7 @@ impl Executor for NemotronHCpuExec {
                         Some(lu) => self.mv(lu, &acc, &mut upd),
                         None => upd.copy_from_slice(&acc),
                     }
-                    if let (Some(us), Some(ds)) = (up_shexp, down_shexp) {
-                        let mut su = vec![0.0f32; us.n_rows()];
-                        let mut sd = vec![0.0f32; ne];
-                        self.mv(us, &cur, &mut su);
-                        su.iter_mut().for_each(|v| *v = relu2(*v));
-                        self.mv(ds, &su, &mut sd);
-                        ops::add(&mut upd, &sd);
-                    }
+                    self.add_shared(gate_shexp, up_shexp, down_shexp, &cur, &mut upd);
                 }
             }
             ops::add(&mut x, &upd);

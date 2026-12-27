@@ -34,7 +34,7 @@ pub(super) fn park_max() -> usize {
 /// Shortest sequence worth parking (`OCAK_PARK_MIN`, default 256 tokens, Nemotron-H 1024): a shorter one costs little to
 /// evaluate again. Nemotron-H's Mamba states make even a short sequence 50-170 MiB.
 fn park_min(arch: &str) -> usize {
-    let default = if arch.starts_with("nemotron_h") { 1024 } else { 256 };
+    let default = if crate::nemotron_h_exec::is_nemotron_h(arch) { 1024 } else { 256 };
     std::env::var("OCAK_PARK_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
@@ -112,13 +112,18 @@ fn linear_snap_min() -> usize {
 /// Linear-state executors that keep the state taken at the start of the prompt's final turn (`linear_snap_point`,
 /// `turn_marker`): the next chat turn re-renders the generation header, not the text before.
 pub(super) fn turn_snap_arch(arch: &str) -> bool {
-    arch == "qwen4exp" || arch.starts_with("nemotron_h") || matches!(arch, "dory2" | "zaya1") || crate::delta_mla_exec::is_delta_mla(arch)
+    arch == "qwen4exp"
+        || crate::nemotron_h_exec::is_nemotron_h(arch)
+        || matches!(arch, "dory2" | "zaya1")
+        || crate::delta_mla_exec::is_delta_mla(arch)
 }
 
 /// The token that ends the part of a prompt its next turn repeats.
 fn turn_marker(arch: &str) -> &'static str {
     if arch == "gigachat4" {
         "<|message_sep|>"
+    } else if arch == "granitehybrid" {
+        "<|start_of_role|>"
     } else {
         "<|im_start|>"
     }
@@ -127,7 +132,9 @@ fn turn_marker(arch: &str) -> &'static str {
 /// Models whose slots keep their sequence for the next turn as the single-request path does (parked in host memory with
 /// its turn-start or end-of-prompt snapshot). Qwen4 does so only for a request that came from there: see `slot_prefix_enabled`.
 pub(super) fn slot_turn_snap(arch: &str) -> bool {
-    arch.starts_with("nemotron_h") || matches!(arch, "nemochonk" | "dory2" | "zaya1") || crate::delta_mla_exec::is_delta_mla(arch)
+    crate::nemotron_h_exec::is_nemotron_h(arch)
+        || matches!(arch, "nemochonk" | "dory2" | "zaya1")
+        || crate::delta_mla_exec::is_delta_mla(arch)
 }
 
 /// Linear-state executors that keep the state at the end of the prompt: Inkling, and NemoChonk, whose `[INST] .. [/INST]`

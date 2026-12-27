@@ -40,7 +40,7 @@ flowchart TD
 | `Qwen4VkExec` | `qwen4exp` | Vulkan (dense layers and routed experts on the GPU; experts split between VRAM and host-visible memory) |
 | `Qwen4HipExec` | `qwen4exp` | HIP (initial native ROCm executor) |
 | `Qwen4Exec` | `qwen4exp` | CPU (reference, also the fallback for layers whose experts fit nowhere) |
-| `NemotronHVkExec`, `NemotronHExec` | `nemotron_h_moe` | Vulkan (VRAM + GTT + CPU experts, Mamba-2 rollback) / CPU reference |
+| `NemotronHVkExec`, `NemotronHExec` | `nemotron_h_moe`, `nemotron_h`, `granitehybrid` | Vulkan (VRAM + GTT + CPU experts, Mamba-2 rollback) / CPU reference |
 | `NemoChonkVkExec`, `NemoChonkExec` | `nemochonk` | Vulkan (3-tier VRAM + GTT + parallel CPU-mmap experts) / CPU reference |
 | `Dory2VkExec`, `Dory2CpuExec` | `dory2` | Vulkan / CPU reference |
 | `ZayaVkExec`, `ZayaCpuExec` | `zaya1` | Vulkan / CPU reference |

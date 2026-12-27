@@ -186,7 +186,7 @@ fn plan_memory_with(
             }
             _ => 0,
         }
-    } else if cfg.arch.starts_with("nemotron_h") {
+    } else if crate::nemotron_h_exec::is_nemotron_h(&cfg.arch) {
         // The executor keeps its own KV for the few attention layers.
         0
     } else if matches!(cfg.arch.as_str(), "dory2" | "zaya1") {
@@ -363,7 +363,7 @@ fn plan_memory_with(
         "dory2-kv"
     } else if cfg.arch == "zaya1" {
         "zaya1-kv"
-    } else if cfg.arch.starts_with("nemotron_h") {
+    } else if crate::nemotron_h_exec::is_nemotron_h(&cfg.arch) {
         "nemotron-h-kv"
     } else if cfg.arch == "inkling2_loop" {
         "inkling-f16"

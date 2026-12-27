@@ -2704,6 +2704,123 @@ fn granite_scales_match_scaled_weights() {
     }
 }
 
+/// IBM Granite 4.0-H: Mamba2 and attention mixers, each with a gated FFN, dense or with routed and shared experts.
+fn build_granite_hybrid(path: &std::path::Path, moe: bool, in_weights: bool) {
+    let mut r = Rng(0x4B1D_90A7_C3E2_581F);
+    let mut ts = Vec::new();
+    let [embd, residual, attention, logit] = if in_weights { GRANITE } else { [1.0; 4] };
+    let q = if in_weights { attention * (HD as f32).sqrt() } else { 1.0 };
+    let mut mat = |name: String, dims: &[usize], scale: f32| {
+        let n: usize = dims.iter().product();
+        let one = name.contains("norm") || name.contains("ssm_a");
+        ts.push(T {
+            name,
+            dims: dims.iter().map(|&d| d as u64).collect(),
+            data: (0..n).map(|_| if one { scale } else { r.next() * scale }).collect(),
+            rotate: false,
+        });
+    };
+    let (kv, n_exp, ff_sh) = ([0usize, NKV, 0], 8usize, 32usize);
+    let (inner, state, heads) = (2 * E, 16usize, 8usize);
+    let ch = inner + 2 * state;
+    mat("token_embd.weight".into(), &[E, V], embd);
+    mat("output.weight".into(), &[E, V], 1.0 / logit);
+    mat("output_norm.weight".into(), &[E], 1.0);
+    for (l, &nkv) in kv.iter().enumerate() {
+        let p = |s: &str| format!("blk.{l}.{s}");
+        mat(p("attn_norm.weight"), &[E], 1.0);
+        mat(p("ffn_norm.weight"), &[E], 1.0);
+        if nkv == 0 {
+            mat(p("ssm_in.weight"), &[E, inner + ch + heads], 1.0);
+            mat(p("ssm_conv1d.weight"), &[4, ch], 1.0);
+            mat(p("ssm_conv1d.bias"), &[ch], 1.0);
+            mat(p("ssm_dt.bias"), &[heads], 1.0);
+            mat(p("ssm_a"), &[1, heads], -1.0);
+            mat(p("ssm_d"), &[1, heads], 1.0);
+            mat(p("ssm_norm.weight"), &[inner], 1.0);
+            mat(p("ssm_out.weight"), &[inner, E], residual);
+        } else {
+            mat(p("attn_q.weight"), &[E, HD * NH], q);
+            mat(p("attn_k.weight"), &[E, HD * nkv], 1.0);
+            mat(p("attn_v.weight"), &[E, HD * nkv], 1.0);
+            mat(p("attn_output.weight"), &[HD * NH, E], residual);
+        }
+        if moe {
+            mat(p("ffn_gate_inp.weight"), &[E, n_exp], 1.0);
+            mat(p("ffn_gate_exps.weight"), &[E, FF, n_exp], 1.0);
+            mat(p("ffn_up_exps.weight"), &[E, FF, n_exp], 1.0);
+            mat(p("ffn_down_exps.weight"), &[FF, E, n_exp], residual);
+            mat(p("ffn_gate_shexp.weight"), &[E, ff_sh], 1.0);
+            mat(p("ffn_up_shexp.weight"), &[E, ff_sh], 1.0);
+            mat(p("ffn_down_shexp.weight"), &[ff_sh, E], residual);
+        } else {
+            mat(p("ffn_gate.weight"), &[E, FF], 1.0);
+            mat(p("ffn_up.weight"), &[E, FF], 1.0);
+            mat(p("ffn_down.weight"), &[FF, E], residual);
+        }
+    }
+    let mut kvs = vec![
+        Kv::Str("general.architecture", "granitehybrid".into()),
+        Kv::U32("granitehybrid.block_count", kv.len() as u32),
+        Kv::U32("granitehybrid.embedding_length", E as u32),
+        Kv::U32("granitehybrid.feed_forward_length", FF as u32),
+        Kv::U32("granitehybrid.expert_shared_feed_forward_length", ff_sh as u32),
+        Kv::U32("granitehybrid.expert_count", if moe { n_exp as u32 } else { 0 }),
+        Kv::U32("granitehybrid.expert_used_count", if moe { 3 } else { 0 }),
+        Kv::U32("granitehybrid.attention.head_count", NH as u32),
+        Kv::Ints("granitehybrid.attention.head_count_kv", kv.iter().map(|&k| k as i32).collect()),
+        Kv::U32("granitehybrid.attention.key_length", HD as u32),
+        Kv::U32("granitehybrid.ssm.conv_kernel", 4),
+        Kv::U32("granitehybrid.ssm.inner_size", inner as u32),
+        Kv::U32("granitehybrid.ssm.state_size", state as u32),
+        Kv::U32("granitehybrid.ssm.time_step_rank", heads as u32),
+        Kv::U32("granitehybrid.ssm.group_count", 1),
+        Kv::Bool("granitehybrid.rope.scaling.finetuned", false),
+        Kv::U32("granitehybrid.context_length", 256),
+        Kv::F32("granitehybrid.attention.layer_norm_rms_epsilon", 1e-5),
+    ];
+    if !in_weights {
+        kvs.push(Kv::F32("granitehybrid.embedding_scale", GRANITE[0]));
+        kvs.push(Kv::F32("granitehybrid.residual_scale", GRANITE[1]));
+        kvs.push(Kv::F32("granitehybrid.attention.scale", GRANITE[2]));
+        kvs.push(Kv::F32("granitehybrid.logit_scale", GRANITE[3]));
+    }
+    write_gguf(path, &kvs, &ts);
+}
+
+#[test]
+fn granite_hybrid_cpu_and_vk_match() {
+    use ocak_engine::nemotron_h_exec::NemotronHCpuExec;
+    for moe in [false, true] {
+        let open = |in_weights: bool| {
+            let path = std::env::temp_dir().join(format!("ocak-granite-h-{moe}-{in_weights}-{}.gguf", std::process::id()));
+            build_granite_hybrid(&path, moe, in_weights);
+            let g = Arc::new(GgufFile::open(&path).unwrap());
+            let _ = std::fs::remove_file(&path);
+            g
+        };
+        let g = open(false);
+        let want = logits_per_token(&mut NemotronHCpuExec::new(open(true), 256).unwrap());
+        let a = logits_per_token(&mut NemotronHCpuExec::new(g.clone(), 256).unwrap());
+        let size = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let err = want.iter().zip(&a).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+        assert!(
+            err < 1e-3 * size,
+            "granite hybrid metadata != scaled weights (moe={moe}, err={err}, size={size})"
+        );
+        #[cfg(feature = "vulkan")]
+        {
+            use ocak_engine::nemotron_h_vk::NemotronHVkExec;
+            let _gpu = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(mut vk) = NemotronHVkExec::new(g.clone(), 256) {
+                assert_logits_match("granite hybrid VK per-token vs CPU", &a, &logits_per_token(&mut vk));
+                vk.reset_recurrent().unwrap();
+                assert_logits_match("granite hybrid VK batched vs CPU", &a, &logits_batched(&mut vk));
+            }
+        }
+    }
+}
+
 /// A decision model's prompt: the last token's logits when every token sees the whole prompt.
 #[test]
 fn both_ways_cpu_and_vk_match() {

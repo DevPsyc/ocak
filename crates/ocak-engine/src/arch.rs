@@ -494,6 +494,13 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         ..ArchSpec::base("nemotron_h_moe")
     },
     ArchSpec {
+        // IBM Granite 4.0-H: the same Mamba2 and attention, FFNs with a SiLU gate, dense or with routed experts.
+        moe: MoeStyle::Custom,
+        custom_exec: true,
+        hip_supported: false,
+        ..ArchSpec::base("granitehybrid")
+    },
+    ArchSpec {
         // OpenAI gpt-oss (20B / 120B): alternating SWA(128) + full attention with per-head attention sinks,
         // YaRN RoPE, Q/K/V/O/router/expert biases, and MXFP4 MoE with clamped SwiGLU (alpha=1.702, limit=7.0).
         layout: LayerLayout::PeriodicSwa,

@@ -328,6 +328,13 @@ Decided against, or not possible here, with the reason:
   Flint Q4_K_M: 0.01-0.025 at 300 to 700 tokens, but 0.1-0.7 on windows that hold a few unstable tokens (KL above 1 on
   each of them). Our exact CPU, integer CPU and Vulkan runs disagree with each other by as much on the same tokens, so
   this looks like its router reacting to rounding; it was not confirmed with a higher-precision file (43 GB in Q8_0).
+- **Granite (`granite`, `granitemoe`)**: `ArchSpec` entries. `GraniteScales` (`config.rs`) turns the four constants into
+  what the executors have: the residual scale goes away with the embedding scale and the norms' epsilon divided by it,
+  the attention scale rides on the RoPE table's magnitude, the logit scale is folded into the final norm. KL against
+  llama.cpp: 0.0001 to 0.0015 with BF16 weights, 0.01 to 0.03 with Q4_K_M. **Granite 4.0-H (`granitehybrid`)** runs on the
+  Nemotron-H executors: one of its blocks is two of their ops, the FFNs have a SiLU gate and a softmax router. H-350M BF16
+  0.0001 to 0.0004, H-Tiny Q4_K_M 0.005 to 0.015 with the experts in VRAM, in host memory with and without the cache, and
+  on the CPU.
 - **Nemotron-H (`nemotron_h_moe`, `nemotron_h`)**: `nemotron_h_exec.rs` (CPU reference) and `nemotron_h_vk.rs`
   (Vulkan): Mamba2 layers with `mamba2_conv` (strided xBC input, conv bias) and `mamba2_scan` (one workgroup per head,
   the state in registers, the `D` skip and `silu(z)` gate fused; head_dim <= 64, d_state <= 128), no-RoPE GQA on the

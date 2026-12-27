@@ -333,7 +333,7 @@ pub fn assess(g: &GgufFile, backend: BackendKind, req_ctx: usize, free: FreeMem)
     let streamed = matches!(backend, BackendKind::Vulkan)
         && (cfg.arch == "qwen4exp"
             || cfg.arch == "nemochonk"
-            || cfg.arch.starts_with("nemotron_h")
+            || crate::nemotron_h_exec::is_nemotron_h(&cfg.arch)
             || crate::delta_mla_exec::is_delta_mla(&cfg.arch));
     // Where `VkExec` puts a dense model's layers.
     let dense = (matches!(backend, BackendKind::Vulkan) && cfg.moe.is_none() && !cfg.spec().custom_exec)

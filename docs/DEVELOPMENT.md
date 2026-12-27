@@ -114,8 +114,8 @@ many crates). It skips the tests that load real models from `~/models`; `--full`
 an RX 6700 XT). Use `--full` for changes to the engine, executors or kernels.
 
 GitHub Actions (`.github/workflows/ci.yml`) runs on every push on a GitHub-hosted machine:
-clippy with warnings as errors, a check without the GPU features, the CPU unit tests and the
-server's loopback tests (`cargo test -p ocak-server --lib loopback`).
+clippy with warnings as errors, a check without the GPU features, and the tests that
+need neither a GPU nor models (`cargo test --workspace --exclude ocak-vk`).
 
 The clippy command used there:
 

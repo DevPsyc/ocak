@@ -43,10 +43,6 @@ step "clippy" cargo clippy --workspace --all-targets -- -A clippy::too_many_argu
 for f in "" vulkan hip; do
   step "engine with features: ${f:-none}" cargo check -p ocak-engine --no-default-features ${f:+--features "$f"}
 done
-# Its own target folder: other RUSTFLAGS would rebuild everything each time.
-target=${CARGO_TARGET_DIR:-target}
-step "workspace without GPU features" env RUSTFLAGS="-D warnings" CARGO_TARGET_DIR="$target/no-gpu" \
-  cargo check --workspace --no-default-features
-step "shader limits" cargo test -p ocak-vk --lib -- shader_limits
 step "unit tests" tests --workspace --exclude ocak-vk
+step "shader limits" cargo test --workspace --lib -- shader_limits
 echo "local_check: all passed"

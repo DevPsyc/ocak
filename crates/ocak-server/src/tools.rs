@@ -47,6 +47,7 @@ pub enum ToolDialect {
     Harmony,
 }
 
+const LFM_TOOLS_OPEN: &str = "List of tools: [";
 const ZYPHRA_CALL_OPEN: &str = "<zyphra_tool_call>";
 const ZYPHRA_CALL_CLOSE: &str = "</zyphra_tool_call>";
 
@@ -73,7 +74,7 @@ impl ToolDialect {
             Some(Self::Harmony)
         } else if t.contains("<|content_invoke_tool_json|>") {
             Some(Self::Inkling)
-        } else if t.contains(LFM_CALL_OPEN) && t.contains("List of tools: [") {
+        } else if t.contains(LFM_CALL_OPEN) && t.contains(LFM_TOOLS_OPEN) {
             Some(Self::Lfm)
         } else if t.contains(ZYPHRA_CALL_OPEN) {
             Some(Self::Zyphra)
@@ -296,14 +297,30 @@ impl ToolChoice {
     }
 
     /// Appends the "must call" instruction to the tools system message (models without
-    /// constrained decoding follow it reliably enough; nothing is forced).
-    pub fn instruct(&self, msgs: &mut [ChatMessage]) {
+    /// constrained decoding follow it reliably enough; nothing is forced). When the model's own template
+    /// declares the tools, it goes to the client's system prompt right after them, or to a new one.
+    pub fn instruct(&self, msgs: &mut Vec<ChatMessage>, tools: &[ToolDef]) {
         let text = match self {
-            Self::Required => "You must call at least one of these functions in your reply.".to_string(),
-            Self::Named(n) => format!("You must call the function `{n}` in your reply."),
+            // The names matter: without them Gemma 4 answered most requests with plain text.
+            Self::Required => format!(
+                "You must reply with a call to at least one of these functions: {}. Do not answer in plain text, even if no function seems needed.",
+                tools.iter().map(|t| format!("`{}`", t.name)).collect::<Vec<_>>().join(", ")
+            ),
+            Self::Named(n) => format!(
+                "You must reply with a call to the function `{n}`. Do not answer in plain text, even if the function does not seem needed."
+            ),
             _ => return,
         };
-        if let Some(first) = msgs.first_mut().filter(|m| m.role == "system" && m.content.contains("<tools>")) {
+        if msgs.first().is_some_and(|m| m.role == "tool_declare") {
+            match msgs.get_mut(1).filter(|m| matches!(m.role.as_str(), "system" | "developer")) {
+                Some(system) if !system.content.is_empty() => system.content.push_str(&format!("\n\n{text}")),
+                Some(system) => system.content = text,
+                None => msgs.insert(1, ChatMessage::new("system", text)),
+            }
+            return;
+        }
+        let declares = |c: &str| c.contains("<tools>") || c.contains(LFM_TOOLS_OPEN);
+        if let Some(first) = msgs.first_mut().filter(|m| m.role == "system" && declares(&m.content)) {
             first.content.push_str("\n\n");
             first.content.push_str(&text);
         }
@@ -1070,7 +1087,7 @@ fn lfm_tools_line(tools: &[ToolDef]) -> String {
             crate::vision::clean_text(&ocak_tok::template::python_json(&def))
         })
         .collect();
-    format!("List of tools: [{}]", defs.join(", "))
+    format!("{LFM_TOOLS_OPEN}{}]", defs.join(", "))
 }
 
 /// Writes the calls of earlier assistant turns into their text, as LFM2's chat template does. The tags are placeholders
@@ -2096,6 +2113,58 @@ mod tests {
         let mut g = ToolCallGate::in_call();
         assert_eq!(g.push("anything"), "");
         assert_eq!(g.flush(), "");
+    }
+
+    #[test]
+    fn tool_choice_instruction_reaches_every_dialect() {
+        let tools = extract_openai_tools(&[json!({"type": "function", "function": {"name": "f"}})]);
+        let text =
+            "You must reply with a call to the function `f`. Do not answer in plain text, even if the function does not seem needed.";
+        let user = json!({"role": "user", "content": "hi"});
+        let late = json!({"role": "system", "content": "late"});
+        for dialect in [
+            ToolDialect::Hermes,
+            ToolDialect::Xing,
+            ToolDialect::Inkling,
+            ToolDialect::Gemma4,
+            ToolDialect::QwenXml,
+            ToolDialect::Qwen4,
+            ToolDialect::Zyphra,
+            ToolDialect::MiniCpm5,
+            ToolDialect::Atem,
+            ToolDialect::Gcml,
+            ToolDialect::ArgKey,
+            ToolDialect::Lfm,
+            ToolDialect::Harmony,
+        ] {
+            for role in [None, Some("system"), Some("developer")] {
+                let first = role.map(|r| json!({"role": r, "content": "be brief"}));
+                let raw: Vec<Value> = first.into_iter().chain([user.clone(), late.clone()]).collect();
+                let mut msgs = openai_to_chat(&raw, &tools, dialect);
+                let before = msgs.clone();
+                ToolChoice::Auto.instruct(&mut msgs, &tools);
+                assert_eq!(msgs.len(), before.len());
+                ToolChoice::Named("f".into()).instruct(&mut msgs, &tools);
+                let with: Vec<_> = msgs.iter().filter(|m| m.content.contains(text)).collect();
+                assert_eq!(with.len(), 1, "{dialect:?} {role:?}: {msgs:?}");
+                // Templates read only the first message as the system prompt: the client's own stays there.
+                let head = msgs.iter().find(|m| m.role != "tool_declare").unwrap();
+                assert!(head.content.contains(text), "{dialect:?} {role:?}: {msgs:?}");
+                if role.is_some() && before[0].role == "tool_declare" {
+                    assert_eq!(head.content, format!("be brief\n\n{text}"), "{dialect:?} {role:?}");
+                }
+                assert_eq!(msgs.last().unwrap().content, "late", "{dialect:?} {role:?}");
+            }
+        }
+        // Without tools there is nothing to call.
+        let mut msgs = openai_to_chat(&[user], &[], ToolDialect::Gemma4);
+        ToolChoice::Required.instruct(&mut msgs, &[]);
+        assert_eq!(msgs.len(), 1);
+        // "required" names every tool.
+        let tools = extract_openai_tools(&[json!({"name": "f"}), json!({"name": "g"})]);
+        let mut msgs = openai_to_chat(&[], &tools, ToolDialect::Gemma4);
+        ToolChoice::Required.instruct(&mut msgs, &tools);
+        assert!(msgs[1].content.contains("these functions: `f`, `g`."), "{msgs:?}");
     }
 
     #[test]

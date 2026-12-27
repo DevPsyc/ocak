@@ -419,7 +419,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     let model_id = entry.id.clone();
     let dialect = st.tool_dialect_for(&entry.id, fam, &entry.arch);
     let mut chat_msgs = tools::openai_to_chat(&req.messages, &tool_defs, dialect);
-    tool_choice.instruct(&mut chat_msgs);
+    tool_choice.instruct(&mut chat_msgs, &tool_defs);
 
     let effort = req
         .reasoning_effort

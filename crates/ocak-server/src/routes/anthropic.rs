@@ -61,7 +61,7 @@ pub(crate) fn anthropic_to_chat(
     tool_defs: &[tools::ToolDef],
 ) -> Vec<ChatMessage> {
     let mut msgs = tools::anthropic_messages_to_chat(req.system.as_ref(), &req.messages, tool_defs, dialect);
-    choice.instruct(&mut msgs);
+    choice.instruct(&mut msgs, tool_defs);
     msgs
 }
 

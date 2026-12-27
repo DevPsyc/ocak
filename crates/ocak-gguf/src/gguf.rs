@@ -133,6 +133,8 @@ pub struct GgufFile {
 
 struct Shard {
     path: PathBuf,
+    /// Lets copies out of `mmap` read missing parts from the file (declared first: forgotten before the unmap).
+    cold: Option<crate::coldread::Registration>,
     /// The whole file; a placeholder when only the header is known (`GgufFile::from_headers`).
     mmap: Mmap,
     file_len: u64,
@@ -144,6 +146,7 @@ struct Shard {
 
 /// One file's header, parsed.
 struct Parsed {
+    cold: Option<crate::coldread::Registration>,
     mmap: Mmap,
     file_len: u64,
     version: u32,
@@ -361,6 +364,7 @@ impl GgufFile {
             index: self.index.clone(),
             shards: vec![Shard {
                 path: self.path.clone(),
+                cold: None,
                 mmap: no_data()?,
                 file_len,
                 data_offset: self.data_offset,
@@ -380,6 +384,7 @@ impl GgufFile {
             path: path.clone(),
             data_offset: first.data_offset,
             base: 0,
+            cold: first.cold,
             mmap: first.mmap,
             file_len: first.file_len,
         }];
@@ -414,6 +419,7 @@ impl GgufFile {
                 }));
                 shards.push(Shard {
                     path: f,
+                    cold: part.cold,
                     mmap: part.mmap,
                     file_len: part.file_len,
                     data_offset: part.data_offset,
@@ -477,6 +483,7 @@ fn read_one(path: &Path) -> R<Parsed> {
         }
         let mmap = unsafe { Mmap::map(&file)? };
         let mut p = parse_header(&mmap, mmap.len() as u64)?;
+        p.cold = crate::coldread::Registration::new(&mmap, file);
         p.mmap = mmap;
         Ok(p)
     }
@@ -625,6 +632,7 @@ fn parse_header(b: &[u8], file_len: u64) -> R<Parsed> {
             }
         }
         Ok(Parsed {
+            cold: None,
             mmap: no_data()?,
             file_len,
             version,
@@ -823,6 +831,9 @@ impl GgufFile {
         if self.resident_fraction() > 0.9 {
             return; // already cached: reading it again only competes for memory bandwidth (~110 ms)
         }
+        if self.shards.iter().any(|sh| sh.cold.as_ref().is_some_and(|c| c.past_page_cache())) {
+            return; // too large for the page cache: the uploads read what they need themselves
+        }
         let parts: Vec<(PathBuf, u64, u64)> = self
             .shards
             .iter()
@@ -846,6 +857,30 @@ impl GgufFile {
                 }
             }
         });
+    }
+
+    /// Asks the system to read these tensors into the page cache in the background (`MADV_WILLNEED`, Unix): for weights the
+    /// CPU computes with straight from the mapping, whose first use would otherwise wait for one small read after another.
+    pub fn will_need<'a>(&self, tensors: impl IntoIterator<Item = &'a TensorInfo>) {
+        #[cfg(unix)]
+        for t in tensors {
+            let d = self.tensor_data(t);
+            if d.is_empty() {
+                continue;
+            }
+            // The address must be the start of a page.
+            let start = d.as_ptr() as usize & !4095;
+            // SAFETY: a range inside the live read-only mapping; the advice only starts reads.
+            unsafe {
+                libc::madvise(
+                    start as *mut libc::c_void,
+                    d.as_ptr() as usize + d.len() - start,
+                    libc::MADV_WILLNEED,
+                )
+            };
+        }
+        #[cfg(not(unix))]
+        let _ = tensors.into_iter().count();
     }
 
     /// Unmaps the tensor pages from this process (`MADV_DONTNEED` on Unix). After the weights were copied to the GPU, on

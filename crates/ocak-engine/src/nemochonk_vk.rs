@@ -670,17 +670,7 @@ impl NemoChonkVkExec {
                     cpu_tis.push(down_ti.clone());
                 }
             }
-            let g_warm = Arc::clone(&exec.g);
-            std::thread::spawn(move || {
-                for ti in &cpu_tis {
-                    let raw = g_warm.tensor_data(ti);
-                    if !raw.is_empty() {
-                        unsafe {
-                            libc::madvise(raw.as_ptr() as *mut libc::c_void, raw.len(), libc::MADV_WILLNEED);
-                        }
-                    }
-                }
-            });
+            exec.g.will_need(&cpu_tis);
         }
         Ok(exec)
     }

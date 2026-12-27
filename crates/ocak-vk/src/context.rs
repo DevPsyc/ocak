@@ -118,6 +118,10 @@ pub(crate) const STAGING_SIZE: u64 = 64 * 1024 * 1024;
 /// As for `copy_nonoverlapping`.
 unsafe fn par_copy(src: *const u8, dst: *mut u8, n: usize) {
     const MIN_PART: usize = 4 << 20;
+    // Weights that are still on disk: large reads instead of page faults.
+    if ocak_gguf::coldread::copy(src, dst, n) {
+        return;
+    }
     let threads = std::thread::available_parallelism().map_or(1, |p| p.get()).clamp(1, 6);
     let parts = (n / MIN_PART).clamp(1, threads);
     if parts == 1 {

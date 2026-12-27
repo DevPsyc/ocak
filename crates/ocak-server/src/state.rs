@@ -455,22 +455,37 @@ impl AppState {
         let catalog = scan(&cfg.models_dirs);
         let presets = Presets::load(&cfg.presets_path);
         let gpu = discover_amd_gpu();
-        let vram_total = gpu
-            .as_ref()
-            .map(|g| {
-                let t = g.telemetry();
-                if t.is_apu() && ocak_engine::amd_apu_selected() {
-                    let host = ocak_sysfs::amdgpu::host_memory().available_bytes;
-                    if host > 0 {
-                        t.effective_total_bytes().min(host)
+        let vk_devices = ocak_engine::list_gpu_devices();
+        let selected_vk = ocak_engine::resolve_gpu_index(&vk_devices, ocak_engine::preferred_gpu().as_deref())
+            .ok()
+            .and_then(|i| vk_devices.iter().find(|d| d.index == i));
+        let vram_total = match selected_vk {
+            Some(d) if d.vendor_id == 0x10de => ocak_sysfs::discover_nvidia_gpu(Some(&d.name))
+                .map(|g| g.telemetry().vram_total_bytes)
+                .filter(|&b| b > 0)
+                .unwrap_or_else(|| if d.vram_bytes > 0 { d.vram_bytes } else { 12 << 30 }),
+            _ => gpu
+                .as_ref()
+                .map(|g| {
+                    let t = g.telemetry();
+                    if t.is_apu() && ocak_engine::amd_apu_selected() {
+                        let host = ocak_sysfs::amdgpu::host_memory().available_bytes;
+                        if host > 0 {
+                            t.effective_total_bytes().min(host)
+                        } else {
+                            t.effective_total_bytes()
+                        }
                     } else {
                         t.effective_total_bytes()
                     }
-                } else {
-                    t.effective_total_bytes()
-                }
-            })
-            .unwrap_or(12 << 30);
+                })
+                .or_else(|| {
+                    ocak_sysfs::discover_nvidia_gpu(None)
+                        .map(|g| g.telemetry().vram_total_bytes)
+                        .filter(|&b| b > 0)
+                })
+                .unwrap_or(12 << 30),
+        };
         let sleep_secs = if cfg.sleep_idle_seconds > 0 {
             cfg.sleep_idle_seconds
         } else {
@@ -490,7 +505,7 @@ impl AppState {
             catalog: std::sync::RwLock::new(Arc::new(catalog)),
             presets,
             gpu,
-            vk_devices: ocak_engine::list_gpu_devices(),
+            vk_devices,
             hip: hip_probe(),
             strata: StrataBridge::probe(),
             mergen: MergenBridge::default(),
@@ -1056,7 +1071,7 @@ impl AppState {
             match cached {
                 Some(hit) => hit,
                 None => {
-                    let g = self.gpu.as_ref().map(|d| d.telemetry());
+                    let g = self.live_gpu_telemetry();
                     let hm = host_memory();
                     let ci = cpu_info();
                     let mut guard = self.telemetry_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -1190,6 +1205,23 @@ impl AppState {
             mem.vram = Some(free.max(usual));
         }
         (mem, busy)
+    }
+
+    /// Live GPU telemetry matching the currently selected Vulkan device (AMD sysfs or NVIDIA NVML).
+    fn live_gpu_telemetry(&self) -> Option<GpuTelemetry> {
+        let selected = ocak_engine::resolve_gpu_index(&self.vk_devices, ocak_engine::preferred_gpu().as_deref())
+            .ok()
+            .and_then(|i| self.vk_devices.iter().find(|d| d.index == i));
+        match selected {
+            Some(d) if d.vendor_id == 0x10de => ocak_sysfs::discover_nvidia_gpu(Some(&d.name)).map(|g| g.telemetry()),
+            Some(d) if d.vendor_id == 0x1002 => self.gpu.as_ref().map(|g| g.telemetry()),
+            Some(_) => None,
+            None => self
+                .gpu
+                .as_ref()
+                .map(|g| g.telemetry())
+                .or_else(|| ocak_sysfs::discover_nvidia_gpu(None).map(|g| g.telemetry())),
+        }
     }
 
     /// Returns `(selected_gpu_override, gpu_devices)` for status/settings responses.

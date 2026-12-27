@@ -131,7 +131,7 @@
   .chatItem .rename-in { flex:1; min-width:0; padding:3px 6px; font-size:13px; border-radius:6px; }
   .chatItem .acts-side { display:flex; align-items:center; gap:1px; flex:none; }
   .chatItem .icon-btn { opacity:0; }
-  .chatItem:hover .icon-btn, .chatItem.on .icon-btn { opacity:1; }
+  .chatItem:hover .icon-btn, .chatItem.on .icon-btn, .chatItem:focus-within .icon-btn { opacity:1; }
   .side-empty { color:var(--faint); font-size:13px; padding:16px 10px; line-height:1.5; }
   .row { display:flex; gap:10px; }
   .row > div { flex:1; min-width:0; }
@@ -213,7 +213,7 @@
   .meta { display:flex; flex-wrap:wrap; align-items:center; gap:4px; font-size:12px; color:var(--faint); margin-left:-6px; }
   .meta .stat { font-family:var(--mono); font-size:11.5px; margin-left:4px; }
   .msg.assistant .meta .icon-btn { opacity:.0; transition:opacity .15s; }
-  .msg.assistant:hover .meta .icon-btn, .msg.assistant.last .meta .icon-btn { opacity:1; }
+  .msg.assistant:hover .meta .icon-btn, .msg.assistant:focus-within .meta .icon-btn, .msg.assistant.last .meta .icon-btn { opacity:1; }
   .note { font-size:12px; color:var(--warn); margin-left:4px; }
   .cursor::after { content:""; display:inline-block; width:8px; height:1.05em; vertical-align:text-bottom; margin-left:2px; border-radius:2px; background:var(--grad); animation:blink 1s steps(2) infinite; }
   @keyframes blink { 50% { opacity:0; } }
@@ -1096,7 +1096,7 @@ function renderModelMenu() {
   const active = models.find(m => m.residency === 'active_gpu');
   if (active) {
     const un = el('button', null, 'Unload'); un.title = 'Unload ' + active.id + ' and free the GPU';
-    un.onclick = async () => { un.disabled = true; await modelAction(active.id, 'sleep'); };
+    un.onclick = () => modelAction(active.id, 'sleep', un);
     btns.append(un);
   }
   const manage = el('button', null, 'Manage'); manage.title = 'Open the dashboard'; manage.onclick = () => showTab(false);

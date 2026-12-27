@@ -74,9 +74,8 @@ alias = minicpm, minicpm-15b
 Case matters. Replies still carry the model's own id, and `/v1/models` lists the names in `aliases`. Deleting a model
 takes its id only. The file is read when the server starts.
 
-The server does not start when an alias is already the id or an alias of another model. An alias in `[*]` goes to every
-model without its own, so it only works with one such model. If a model downloaded later has the name of an alias, the
-alias is ignored with a log message.
+When an alias is already the id or an alias of another model, that model keeps the name and the log has a warning. An
+alias in `[*]` goes to every model without its own, so it only works with one such model.
 
 ### Draft models per model
 

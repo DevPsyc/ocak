@@ -1025,7 +1025,7 @@ async fn preset_alias_names_a_model() {
     };
     // `tiny` is also a part of `tiny-chat`, and `ALPHA-Q4` differs from a model's id only in case.
     let state = with("[beta-Q4]\nalias = tiny, MiniCPM5-15B-A2.5B, ALPHA-Q4\n");
-    assert_eq!(state.check_aliases(), Ok(()));
+    assert!(state.alias_conflicts().is_empty());
     let found = |name: &str| state.find_model(name).map(|e| e.id);
     for (name, id) in [
         ("MiniCPM5-15B-A2.5B", Some("beta-Q4")),
@@ -1059,8 +1059,11 @@ async fn preset_alias_names_a_model() {
         "[alpha-Q4]\nalias = same\n[beta-Q4]\na = same\n",
         "[*]\nalias = same\n",
     ] {
-        let err = with(ini).check_aliases().unwrap_err();
-        assert!(err.contains("alpha-Q4") && err.contains("beta-Q4"), "{ini}: {err}");
+        let conflicts = with(ini).alias_conflicts();
+        assert!(
+            conflicts.len() == 1 && conflicts[0].contains("alpha-Q4") && conflicts[0].contains("beta-Q4"),
+            "{ini}: {conflicts:?}"
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

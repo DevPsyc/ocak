@@ -584,9 +584,7 @@ impl AppState {
         *self.catalog.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(fresh);
         self.vision_mmproj_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.audio_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        if let Err(e) = self.check_aliases() {
-            tracing::warn!("{e}: alias ignored");
-        }
+        self.warn_alias_conflicts();
         n
     }
 
@@ -599,16 +597,30 @@ impl AppState {
         }
     }
 
-    /// Fails when an alias is already the id or an alias of another model.
-    pub fn check_aliases(&self) -> Result<(), String> {
+    /// One message per alias that is already the id or an alias of another model. That model keeps the name.
+    pub(crate) fn alias_conflicts(&self) -> Vec<String> {
+        let mut ignored = std::collections::BTreeMap::<_, (String, Vec<String>)>::new();
         for e in self.catalog().iter() {
             for alias in self.preset_aliases(e) {
                 if let Some(other) = self.find_model(alias).filter(|m| m.id != e.id) {
-                    return Err(format!("alias '{alias}' for model '{}' conflicts with model '{}'", e.id, other.id));
+                    ignored
+                        .entry(alias.to_string())
+                        .or_insert((other.id, Vec::new()))
+                        .1
+                        .push(e.id.clone());
                 }
             }
         }
-        Ok(())
+        ignored
+            .into_iter()
+            .map(|(alias, (id, models))| format!("alias '{alias}' stands for model '{id}', ignored for '{}'", models.join("', '")))
+            .collect()
+    }
+
+    pub fn warn_alias_conflicts(&self) {
+        for c in self.alias_conflicts() {
+            tracing::warn!("{c}");
+        }
     }
 
     /// The aliases that lead to this model, without those another model has.

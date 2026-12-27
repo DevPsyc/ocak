@@ -626,6 +626,12 @@ fn nan_output_is_an_error_vulkan() {
     nan_output_is_an_error(BackendKind::Vulkan);
 }
 
+#[test]
+#[ignore = "needs a HIP GPU"]
+fn nan_output_is_an_error_hip() {
+    nan_output_is_an_error(BackendKind::Hip);
+}
+
 /// With context shifting, a model that repeats itself would answer such a request forever.
 #[test]
 fn server_reply_ends_with_the_context() {

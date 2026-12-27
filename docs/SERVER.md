@@ -297,6 +297,9 @@ The unit runs `~/.local/bin/ocakd` on port 8090 (plus `--compat-port 11434`) and
   launch failure / illegal address) after a driver reset, the running requests get the error, the model
   is unloaded and the next request reloads it on a fresh device, instead of every request failing until
   `ocakd` restarts.
+- **NaN output.** If no logit is a number, on any backend, the request fails with "the model's output is not a
+  number (NaN)". When several requests run together, only the broken reply ends early, with finish reason
+  `length` and a line on stderr. Its KV pages are not reused.
 - **Sleep / unload.** Persisting the disk prefix cache (`OCAK_KV_CACHE_FILE`) and releasing the device
   run on a blocking thread, so other requests are served meanwhile; no model loads until the old one has
   released its VRAM.

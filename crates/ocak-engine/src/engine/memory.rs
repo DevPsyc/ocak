@@ -649,9 +649,47 @@ fn cap_kv_pages_for_vulkan_fixed(n_pages: usize, max_ctx: usize, page_bytes: u64
     (n_pages.min(cap).max(min_pages(max_ctx)), max_ctx)
 }
 
-/// KV budget: the free GPU memory at load (`placement_free_vram`) less the weights and a margin (512 MiB on an AMD APU).
+/// Headroom left free when sizing the KV cache: 512 MiB on AMD APUs, 256 MiB on <=2.5 GiB discrete GPUs, 384 MiB on
+/// <=4 GiB discrete GPUs, and 768 MiB on larger GPUs.
+pub(crate) fn kv_budget_margin(free: u64, apu: bool) -> u64 {
+    if apu {
+        512 << 20
+    } else if free > 0 && free <= (2560 << 20) {
+        256 << 20
+    } else if free > 0 && free <= (4 << 30) {
+        384 << 20
+    } else {
+        768 << 20
+    }
+}
+
+/// Whether the selected Vulkan device is an integrated GPU (cached per GPU preference so planning loops do not
+/// repeatedly create and destroy Vulkan instances).
+fn selected_gpu_shared() -> bool {
+    type Cached = Option<(Option<String>, bool)>;
+    static LAST: std::sync::Mutex<Cached> = std::sync::Mutex::new(None);
+    let want = crate::preferred_gpu();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, r)) = last.as_ref().filter(|(w, _)| *w == want) {
+        return *r;
+    }
+    let devs = crate::list_gpu_devices();
+    let r = crate::resolve_gpu_index(&devs, want.as_deref())
+        .ok()
+        .and_then(|i| devs.iter().find(|d| d.index == i))
+        .is_some_and(|d| !d.discrete);
+    *last = Some((want, r));
+    r
+}
+
+/// KV budget: the free GPU memory at load (`placement_free_vram`) less the weights and a margin.
 fn vram_kv_budget(free: Option<u64>, weight_bytes: u64) -> Option<u64> {
+    let free = free?;
     let apu = ocak_sysfs::amdgpu::discover_amd_gpu().is_some_and(|d| d.telemetry().is_apu());
-    let margin = if apu { 512 << 20 } else { 768 << 20 };
-    Some(free?.saturating_sub(weight_bytes).saturating_sub(margin))
+    let margin = if selected_gpu_shared() && !apu {
+        768 << 20
+    } else {
+        kv_budget_margin(free, apu)
+    };
+    Some(free.saturating_sub(weight_bytes).saturating_sub(margin))
 }

@@ -69,6 +69,15 @@ pub(crate) fn cpu_split_ok(g: &GgufFile, cfg: &ModelConfig) -> bool {
         })
 }
 
+/// Overhead reserved beyond the KV cache on a discrete GPU: 256 MiB on <=4 GiB cards (matching the smaller Vulkan
+/// scratch buffers), 512 MiB on larger cards.
+pub(crate) fn dense_reserve_overhead(free_vram: Option<u64>) -> u64 {
+    match free_vram {
+        Some(f) if f > 0 && f <= (4u64 << 30) => 256u64 << 20,
+        _ => 512u64 << 20,
+    }
+}
+
 impl DenseLayout {
     pub(crate) fn new(g: &GgufFile, cfg: &ModelConfig, swa: Option<&crate::swa_pool::SwaPlan>, n_pages: usize) -> Self {
         let mut layers = vec![0; cfg.n_layer_phys];
@@ -116,11 +125,11 @@ impl DenseLayout {
     /// VRAM kept free on a discrete GPU for the KV cache, activations and driver overhead. `OCAK_VRAM_RESERVE_MB`
     /// overrides the whole reserve. (A fixed 2.5 GiB pushed a 10.1 GiB model off a 12 GB card even with a small
     /// context, where the real need beyond the weights was about 0.55 GiB in total.)
-    pub(crate) fn reserve(&self) -> u64 {
+    pub(crate) fn reserve(&self, free_vram: Option<u64>) -> u64 {
         std::env::var("OCAK_VRAM_RESERVE_MB")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .map_or(self.kv + (512u64 << 20), |mb| mb << 20)
+            .map_or(self.kv + dense_reserve_overhead(free_vram), |mb| mb << 20)
     }
 
     /// The first layer whose weights stay in host memory; the model's layer count when all fit.
@@ -325,7 +334,7 @@ pub fn assess(g: &GgufFile, backend: BackendKind, req_ctx: usize, free: FreeMem)
     // Where `VkExec` puts a dense model's layers.
     let dense = (matches!(backend, BackendKind::Vulkan) && cfg.moe.is_none() && !cfg.spec().custom_exec)
         .then(|| DenseLayout::new(g, &cfg, plan.swa_plan.as_ref(), plan.n_pages));
-    let first_host = |d: &DenseLayout| free_vram.map_or(cfg.n_layer, |f| d.first_host_layer(f, d.reserve()));
+    let first_host = |d: &DenseLayout| free_vram.map_or(cfg.n_layer, |f| d.first_host_layer(f, d.reserve((!free.shared).then_some(f))));
     let host_layers = dense.as_ref().map_or(0, |d| cfg.n_layer_phys.saturating_sub(first_host(d)));
     // Typical rates: only a load measures them.
     let typical = Rates { cpu: 40e9, pcie: 25e9 };
@@ -333,7 +342,7 @@ pub fn assess(g: &GgufFile, backend: BackendKind, req_ctx: usize, free: FreeMem)
         (Some(d), Some(f))
             if host_layers > 0 && !free.shared && cpu_split_ok(g, &cfg) && std::env::var("OCAK_CPU_FFN").as_deref() != Ok("0") =>
         {
-            d.cpu_split(f, d.reserve(), cfg.n_ff, typical, false)
+            d.cpu_split(f, d.reserve(Some(f)), cfg.n_ff, typical, false)
                 .map_or(0, |s| (d.ffn.iter().sum::<u64>() as f64 * s.host as f64 / cfg.n_ff as f64) as u64)
         }
         _ => 0,
@@ -491,6 +500,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn low_vram_reserve_and_kv_margin() {
+        let two_gb = 2u64 << 30;
+        let four_gb = 4u64 << 30;
+        let twelve_gb = 12u64 << 30;
+        assert_eq!(dense_reserve_overhead(Some(two_gb)), 256u64 << 20);
+        assert_eq!(dense_reserve_overhead(Some(four_gb)), 256u64 << 20);
+        assert_eq!(dense_reserve_overhead(Some(twelve_gb)), 512u64 << 20);
+        assert_eq!(dense_reserve_overhead(None), 512u64 << 20);
+        assert_eq!(dense_reserve_overhead(Some(0)), 512u64 << 20);
+
+        use crate::engine::kv_budget_margin;
+        assert_eq!(kv_budget_margin(two_gb, true), 512u64 << 20);
+        assert_eq!(kv_budget_margin(two_gb, false), 256u64 << 20);
+        assert_eq!(kv_budget_margin(2560u64 << 20, false), 256u64 << 20);
+        assert_eq!(kv_budget_margin(four_gb, false), 384u64 << 20);
+        assert_eq!(kv_budget_margin(twelve_gb, false), 768u64 << 20);
+        assert_eq!(kv_budget_margin(0, false), 768u64 << 20);
     }
 
     #[test]

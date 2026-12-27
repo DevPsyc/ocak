@@ -853,6 +853,9 @@ pub(crate) async fn completions(State(st): State<Arc<AppState>>, Json(req): Json
             "this endpoint needs the native engine; the model is served by a llama-server bridge",
         );
     }
+    if let Err(e) = crate::tools::check_stop_sequences(&req.stop) {
+        return oai_error(StatusCode::BAD_REQUEST, e);
+    }
     if let Err(e) = st.ensure_native(&entry).await {
         return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e);
     }

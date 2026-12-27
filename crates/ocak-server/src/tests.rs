@@ -1433,3 +1433,32 @@ async fn prompts_render_with_the_template_of_the_requested_model() {
         (4096, 131072, 0)
     );
 }
+
+#[tokio::test]
+async fn completions_reject_too_many_or_too_long_stop_sequences() {
+    let dir = std::env::temp_dir().join(format!("ocak-completions-stop-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf(&dir.join("tiny.gguf"));
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    }));
+    let send = |stop: Value| {
+        let app = app.clone();
+        async move {
+            let body = json!({ "model": "tiny", "prompt": "Hi", "max_tokens": 1, "stop": stop });
+            call(&app, "POST", "/v1/completions", Some(body)).await
+        }
+    };
+    let (status, body) = send(json!(vec!["a"; 17])).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("at most 16"), "{body}");
+    let (status, body) = send(json!(["a".repeat(257)])).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("256 bytes"), "{body}");
+    // A valid stop passes the checks (the fake model then fails to load on its own path).
+    let (status, body) = send(json!(["END"])).await;
+    assert_ne!(status, StatusCode::BAD_REQUEST, "{body}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

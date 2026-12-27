@@ -440,8 +440,6 @@ pub(crate) fn fit(st: &AppState, repo: &str, ctx: usize, free: ocak_engine::fit:
     Ok(json!({ "repo": repo, "ctx": ctx, "files": out, "drafter": drafter }))
 }
 
-/// Free bytes on the file system holding `dir` (an existing ancestor). Unix only; elsewhere the space check is skipped
-/// (a full disk still fails the download with a write error).
 /// Free bytes available to the caller on the file system holding `dir` (an existing ancestor).
 #[cfg(windows)]
 pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
@@ -466,6 +464,7 @@ pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
     (ok != 0).then_some(avail)
 }
 
+/// Not known here: the space check is skipped, and a full disk fails the download with a write error.
 #[cfg(not(any(unix, windows)))]
 pub(crate) fn free_bytes(_dir: &Path) -> Option<u64> {
     None

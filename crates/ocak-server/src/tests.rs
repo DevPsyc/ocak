@@ -1038,6 +1038,8 @@ async fn preset_alias_names_a_model() {
         ("ALPHA-Q4", Some("beta-Q4")),
         ("alpha-Q4", Some("alpha-Q4")),
         ("Alpha-q4", Some("alpha-Q4")),
+        ("", None),
+        (".gguf", None),
     ] {
         assert_eq!(found(name).as_deref(), id, "{name}");
     }

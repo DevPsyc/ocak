@@ -907,16 +907,16 @@ impl AppState {
 
         let path = entry.path.clone();
         // Room for two full-length contexts on discrete/large-RAM hosts (prefix cache + concurrent slots).
-        // On <= 16 GiB APUs, default to one full context (+ 16 pages) to avoid reserving ~1.4-2.6 GiB
-        // of unified RAM upfront for a second unused context.
+        // On <= 16 GiB APUs or <= 4 GiB discrete GPUs, default to one full context (+ 16 pages) to avoid reserving
+        // ~1.4-2.6 GiB of unified RAM or ~720 MiB of scarce VRAM upfront for a second unused context.
         let low_ram_uma = self.gpu.as_ref().is_some_and(|g| g.telemetry().is_apu())
             && ocak_engine::amd_apu_selected()
             && ocak_sysfs::amdgpu::host_memory().total_bytes <= (16u64 << 30);
-        let default_kv_pages = if low_ram_uma {
-            (self.cfg.max_ctx.div_ceil(16) + 16).max(256)
-        } else {
-            (self.cfg.max_ctx / 16 * 2).max(1024)
-        };
+        let low_vram_discrete = ocak_engine::resolve_gpu_index(&self.vk_devices, ocak_engine::preferred_gpu().as_deref())
+            .ok()
+            .and_then(|i| self.vk_devices.iter().find(|d| d.index == i))
+            .is_some_and(|d| d.discrete && d.vram_bytes > 0 && d.vram_bytes <= (4u64 << 30));
+        let default_kv_pages = default_kv_pages(self.cfg.max_ctx, low_ram_uma, low_vram_discrete);
         let kv_pages = self.cfg.kv_pages.unwrap_or(default_kv_pages);
         let opts = EngineOptions {
             backend: self.cfg.backend,
@@ -1311,4 +1311,29 @@ pub struct StatusSnapshot {
     pub models: Vec<ModelStatus>,
     /// Effective settings of the currently resident native model (after VRAM/RAM clamping).
     pub active: Option<ActiveEngineStatus>,
+}
+
+fn default_kv_pages(max_ctx: usize, low_ram_uma: bool, low_vram_discrete: bool) -> usize {
+    if low_ram_uma || low_vram_discrete {
+        (max_ctx.div_ceil(16) + 16).max(256)
+    } else {
+        (max_ctx / 16 * 2).max(1024)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_kv_pages;
+
+    #[test]
+    fn default_kv_pages_scales_for_low_vram_and_uma() {
+        // Standard >4 GiB discrete GPU keeps 2x context (at least 1024 pages).
+        assert_eq!(default_kv_pages(4096, false, false), 1024);
+        assert_eq!(default_kv_pages(16384, false, false), 2048);
+        // <=4 GiB discrete GPU defaults to 1x context + 16 pages (at least 256).
+        assert_eq!(default_kv_pages(4096, false, true), 272);
+        assert_eq!(default_kv_pages(2048, false, true), 256);
+        // <=16 GiB APU keeps the same 1x context + 16 pages default.
+        assert_eq!(default_kv_pages(4096, true, false), 272);
+    }
 }

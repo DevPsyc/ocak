@@ -103,7 +103,7 @@ const ENTRIES: &[Entry] = &[
     },
     Entry {
         name: "Qwen3 0.6B",
-        about: "Very small and quick, fits on 2 GB graphics cards and modest PCs.",
+        about: "Very small and quick, for 2 GB graphics cards. Good for simple questions, not for code or facts that matter.",
         repo: "unsloth/Qwen3-0.6B-GGUF",
         file: "Qwen3-0.6B-Q4_K_M.gguf",
         proj: None,
@@ -338,7 +338,7 @@ mod tests {
         assert_eq!(best(pc(11, 22), None), Some("Qwen4 35B"));
         // 16 GB of RAM cannot hold Qwen4's experts next to an 8 GB card.
         assert_ne!(best(pc(7, 11), None), Some("Qwen4 35B"));
-        assert_eq!(best(pc(11, 22), Some(1 * G)), None);
+        assert_eq!(best(pc(11, 22), Some(G)), None);
         // A 2 GB discrete GPU (~1.66 GiB free VRAM, e.g. GTX 750 Ti) gets Qwen3 0.6B instead of no pick.
         let small_gpu = FreeMem {
             vram: Some(1700 << 20),

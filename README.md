@@ -154,7 +154,7 @@ tested models that suit your graphics card, RAM and free disk space, and downloa
 
 ```bash
 # Get a model from Hugging Face into ~/models (owner/repo[:QUANT], default Q4_K_M;
-# a split GGUF, -00001-of-0000N, comes with all its parts)
+# a split GGUF, -00001-of-0000N, comes with all its parts). Run it again to check the file: a damaged one is replaced
 ocak pull unsloth/Qwen3-4B-GGUF
 # With the model's drafter, a small helper for faster answers, where the repository has one
 ocak pull meta-models/Muse-Glimmer-1.5-30B-GGUF --drafter

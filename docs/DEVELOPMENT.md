@@ -2,7 +2,7 @@
 
 ## Requirements
 
-- **Rust**, stable (the CI pins 1.97.0 for clippy).
+- **Rust**, stable (the CI pins 1.97.1 for clippy).
 - **Vulkan 1.3** loader and driver with `shaderInt8`, `storageBuffer8BitAccess`
   and integer dot products. `shaderFloat16` is optional: without it prompts are slower and Qwen4 is not supported. Developed on Mesa RADV (RDNA 2); other drivers are untested.
 - **Shader compiler**: `glslc` (shaderc) or `glslangValidator`; `build.rs` compiles all kernels to

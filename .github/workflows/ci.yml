@@ -37,7 +37,7 @@ jobs:
         # new clippy lints (e.g. 1.100's chunks_exact_to_as_chunks) that fail -D warnings.
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12
         with:
-          toolchain: 1.97.0
+          toolchain: 1.97.1
           components: clippy, rustfmt
 
       - name: Cache dependencies
@@ -84,7 +84,7 @@ jobs:
           vulkan-use-cache: true
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12
         with:
-          toolchain: 1.97.0
+          toolchain: 1.97.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
@@ -104,7 +104,7 @@ jobs:
           vulkan-use-cache: true
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12
         with:
-          toolchain: 1.97.0
+          toolchain: 1.97.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}

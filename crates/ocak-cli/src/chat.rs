@@ -20,7 +20,7 @@ pub struct ChatOpts {
     pub system: Option<String>,
     pub api_key: Option<String>,
     pub models_dir: Option<PathBuf>,
-    pub max_ctx: usize,
+    pub max_ctx: Option<usize>,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
 }
@@ -185,7 +185,10 @@ fn start_server(opts: &ChatOpts, port: &str) -> Result<Spawned> {
         .map(|p| p.with_file_name(format!("ocakd{}", std::env::consts::EXE_SUFFIX)));
     let program = exe.filter(|p| p.exists()).unwrap_or_else(|| PathBuf::from("ocakd"));
     let mut cmd = Command::new(&program);
-    cmd.args(["--host", "127.0.0.1", "--port", port, "--max-ctx", &opts.max_ctx.to_string()]);
+    cmd.args(["--host", "127.0.0.1", "--port", port]);
+    if let Some(n) = opts.max_ctx {
+        cmd.arg("--max-ctx").arg(n.to_string());
+    }
     if let Some(d) = &opts.models_dir {
         cmd.arg("--models-dir").arg(d);
     }

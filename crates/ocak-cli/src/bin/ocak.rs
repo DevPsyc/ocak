@@ -263,9 +263,9 @@ enum Cmd {
         api_key: Option<String>,
         #[arg(long, env = "OCAK_MODELS_DIR")]
         models_dir: Option<PathBuf>,
-        /// Context window when this command starts its own ocakd.
-        #[arg(long, default_value_t = 16384)]
-        max_ctx: usize,
+        /// Context window when this command starts its own ocakd [default: `ctx-size` from the preset file, else 16384]
+        #[arg(long)]
+        max_ctx: Option<usize>,
         #[arg(long)]
         max_tokens: Option<u32>,
         #[arg(long)]

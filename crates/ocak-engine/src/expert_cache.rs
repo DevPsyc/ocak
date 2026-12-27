@@ -78,6 +78,10 @@ pub const TARGET_QWEN3_GEMMA4: usize = 32;
 /// with 32, 73 with 48 and 77 with 64.
 #[cfg(feature = "vulkan")]
 const TARGETS_256: [usize; 4] = [64, 56, 48, 40];
+/// With fewer than 256 experts per layer a cache holds at least the experts of this many tokens: MiniCPM5 MoE uses 16 of
+/// 160, so the 32 that suit 8 used experts are only two tokens' worth.
+#[cfg(feature = "vulkan")]
+const TARGET_TOKENS: usize = 3;
 /// Xing has 64 experts per layer (4 used), so less to gain and a smaller cache: decode 37.6 -> 40.6 tok/s at 16.
 pub const TARGET_XING: usize = 16;
 
@@ -134,6 +138,7 @@ pub fn plan_for_host(resident_now: usize, m: &crate::config::MoeConfig, layer_by
     TARGETS_256
         .into_iter()
         .filter(|_| m.n_expert >= 256)
+        .chain(Some(TARGET_TOKENS * m.n_used).filter(|&t| m.n_expert < 256 && t > TARGET_QWEN3_GEMMA4))
         .map(with)
         .find(fits)
         .unwrap_or_else(|| with(TARGET_QWEN3_GEMMA4))
@@ -437,6 +442,10 @@ mod tests {
             assert_eq!(small, super::plan(true, super::TARGET_QWEN3_GEMMA4, 40, 16, 256, 8, None));
             m.n_expert = 128;
             assert_eq!(run(&m, 32), super::plan(true, super::TARGET_QWEN3_GEMMA4, 40, 16, 128, 8, None));
+            // MiniCPM5 MoE uses 16 experts per token: a cache for three tokens while host memory lasts, else as before.
+            (m.n_expert, m.n_used) = (160, 16);
+            assert_eq!(run(&m, 32), super::plan(true, 48, 40, 16, 160, 16, None));
+            assert_eq!(run(&m, 8), super::plan(true, super::TARGET_QWEN3_GEMMA4, 40, 16, 160, 16, None));
         }
         // Everything resident, or not Vulkan: no cache.
         assert_eq!(super::plan(true, 24, 24, 24, 128, 8, None), (24, 0));

@@ -15,6 +15,12 @@ unfinished: say so, and we help with the rest. One topic per pull request is the
 so please run them before pushing:
 
 ```bash
+ci/local_check.sh
+```
+
+On Windows, or to run them one by one:
+
+```bash
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -A clippy::too_many_arguments \
   -A clippy::needless_range_loop -A clippy::type_complexity -D warnings

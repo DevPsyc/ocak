@@ -109,6 +109,10 @@ validation layer) after changing pipelines, push constants or synchronization.
 
 ## CI
 
+`ci/local_check.sh` runs the same checks on your PC in about half a minute once everything is built (more after changes to
+many crates). It skips the tests that load real models from `~/models`; `--full` includes them (about 5 minutes more on
+an RX 6700 XT). Use `--full` for changes to the engine, executors or kernels.
+
 GitHub Actions (`.github/workflows/ci.yml`) runs on every push on a GitHub-hosted machine:
 clippy with warnings as errors, a check without the GPU features, the CPU unit tests and the
 server's loopback tests (`cargo test -p ocak-server --lib loopback`).

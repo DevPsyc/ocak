@@ -18,6 +18,8 @@ pub struct CatalogEntry {
     /// DFlash drafter (arch `dflash`) or a speculative-decoding head (`mtp-*.gguf`), both loaded next to their model. Only files whose name starts with `mtp-`
     /// count as heads: models with "mtp" elsewhere in the name carry their own NextN layer and are full models.
     pub is_mmproj: bool,
+    /// Scores documents for a query (`cls.output`), and cannot chat.
+    pub is_reranker: bool,
 }
 
 /// Architectures that only turn speech into text. They run from one file and cannot chat.
@@ -28,6 +30,11 @@ pub fn is_speech_arch(arch: &str) -> bool {
 /// Architectures that turn text into speech. They cannot chat.
 pub fn is_tts_arch(arch: &str) -> bool {
     arch == "kokoro"
+}
+
+/// Architectures that read a text at once and give an embedding or a score (`text_encoder`). They cannot chat.
+pub fn is_encoder_arch(arch: &str) -> bool {
+    matches!(arch, "bert" | "nomic-bert")
 }
 
 /// Whether a model is for speech to text: by its architecture, or by the word `asr` in its name (Qwen3-ASR's decoder has
@@ -43,6 +50,10 @@ impl CatalogEntry {
 
     pub fn is_tts(&self) -> bool {
         !self.is_mmproj && is_tts_arch(&self.arch)
+    }
+
+    pub fn is_encoder(&self) -> bool {
+        !self.is_mmproj && is_encoder_arch(&self.arch)
     }
 }
 
@@ -78,6 +89,7 @@ pub fn describe(path: &Path) -> Option<CatalogEntry> {
         size_bytes: g.file_len(),
         arch: g.architecture().unwrap_or("?").to_string(),
         quant_summary: quant_summary(&g),
+        is_reranker: !is_mmproj && g.tensor("cls.output.weight").is_some(),
         n_layers: g.arch_u64("block_count").unwrap_or(0),
         n_ctx_train: g.arch_u64("context_length").unwrap_or(0),
         sha256: cached_sha256(path),

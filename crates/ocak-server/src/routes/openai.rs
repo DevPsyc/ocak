@@ -11,7 +11,6 @@ use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
@@ -1007,7 +1006,11 @@ pub(crate) async fn embeddings(State(st): State<Arc<AppState>>, Json(req): Json<
     let Some(entry) = st.find_model(&req.model) else {
         return oai_error(StatusCode::NOT_FOUND, "model not found");
     };
-    if st.engine_kind(&entry) != "native-vulkan" {
+    if entry.is_reranker {
+        return oai_error(StatusCode::BAD_REQUEST, format!("`{}` scores documents; use /v1/rerank", entry.id));
+    }
+    let encoder = entry.is_encoder();
+    if !encoder && st.engine_kind(&entry) != "native-vulkan" {
         return oai_error(
             StatusCode::NOT_IMPLEMENTED,
             "this endpoint needs the native engine; the model is served by a llama-server bridge",
@@ -1032,42 +1035,30 @@ pub(crate) async fn embeddings(State(st): State<Arc<AppState>>, Json(req): Json<
             return oai_error(StatusCode::BAD_REQUEST, format!("dimensions must be at least 1{max}"));
         }
     }
-    if let Err(e) = st.ensure_native(&entry).await {
-        return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e);
-    }
-    let st_c = Arc::clone(&st);
-    let model_id = entry.id.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let mut guard = st_c.native.blocking_lock();
-        let Some(active) = guard.as_mut() else {
-            return Err("native engine unloaded before request ran".to_string());
-        };
-        if active.id != model_id {
-            return Err(format!("model mismatch: requested '{model_id}' but '{}' is loaded", active.id));
+    if !encoder {
+        if let Err(e) = st.ensure_native(&entry).await {
+            return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e);
         }
-        let mut data = Vec::with_capacity(inputs.len());
-        let mut n_tokens = 0usize;
-        for (idx, txt) in inputs.iter().enumerate() {
-            let (mut vec, n) = match active.engine.embed_text(txt) {
-                Ok(v) => v,
-                Err(e) => {
-                    let msg = e.to_string();
-                    if e.is_device_lost() {
-                        st_c.forget_native_after_device_loss(&mut guard, &model_id);
-                    }
-                    return Err(msg);
-                }
-            };
-            n_tokens += n;
+    }
+    let (st_c, model) = (Arc::clone(&st), entry.clone());
+    let res = tokio::task::spawn_blocking(move || {
+        let vectors = if encoder {
+            st_c.with_encoder(&model, |enc| enc.embed(&inputs).map_err(|e| e.to_string()))
+        } else {
+            st_c.with_native_blocking(&model.id, |eng| {
+                inputs.iter().map(|t| eng.embed_text(t)).collect::<Result<Vec<_>, _>>()
+            })
+        }?;
+        let n_tokens: usize = vectors.iter().map(|v| v.1).sum();
+        let row = |(idx, (mut vec, _)): (usize, (Vec<f32>, usize))| {
             if let Some(d) = dimensions.filter(|&d| d < vec.len()) {
                 vec.truncate(d);
                 ocak_engine::normalize(&mut vec);
             }
             let vec = if base64 { embedding_base64(&vec) } else { json!(vec) };
-            data.push(json!({ "object": "embedding", "index": idx, "embedding": vec }));
-        }
-        st_c.governor.blocking_lock().touch(&model_id, Instant::now());
-        Ok((data, n_tokens))
+            json!({ "object": "embedding", "index": idx, "embedding": vec })
+        };
+        Ok::<_, String>((vectors.into_iter().enumerate().map(row).collect::<Vec<_>>(), n_tokens))
     })
     .await;
     match res {

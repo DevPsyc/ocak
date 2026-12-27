@@ -50,6 +50,11 @@ pub(crate) async fn ocak_load(State(st): State<Arc<AppState>>, AxPath(id): AxPat
         tokio::task::spawn_blocking(move || st.with_tts(&entry, |_| Ok(())))
             .await
             .unwrap_or_else(|e| Err(e.to_string()))
+    } else if entry.is_encoder() {
+        let (st, entry) = (Arc::clone(&st), entry.clone());
+        tokio::task::spawn_blocking(move || st.with_encoder(&entry, |_| Ok(())))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()))
     } else if ocak_gguf::catalog::is_speech_arch(&entry.arch) {
         st.ensure_asr(&entry, None).await
     } else if st.engine_kind(&entry) == "native-vulkan" {

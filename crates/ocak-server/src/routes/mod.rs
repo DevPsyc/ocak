@@ -7,6 +7,7 @@ mod audio;
 mod chats;
 mod hf;
 mod openai;
+mod rerank;
 mod speech;
 
 pub(crate) use admin::*;
@@ -16,4 +17,5 @@ pub(crate) use audio::*;
 pub(crate) use chats::*;
 pub(crate) use hf::*;
 pub(crate) use openai::*;
+pub(crate) use rerank::*;
 pub(crate) use speech::*;

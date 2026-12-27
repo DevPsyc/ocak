@@ -1170,3 +1170,129 @@ fn fuzz_broken_models() {
     let v = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
     fuzz(v("OCAK_FUZZ_SEED", 1000), v("OCAK_FUZZ_ITERS", 5000), true);
 }
+
+/// A tiny text encoder: BERT or Nomic's variant, and a reranker with `head`.
+fn tiny_encoder(rotary: bool, unigram: bool, head: bool) -> Model {
+    let arch = if rotary { "nomic-bert" } else { "bert" };
+    let mut m = Model::tiny()
+        .arch(arch)
+        .set("tokenizer.ggml.model", Kv::Str(if unigram { "t5" } else { "bert" }.into()))
+        .set("tokenizer.ggml.unknown_token_id", Kv::U32(0))
+        .set("tokenizer.ggml.seperator_token_id", Kv::U32(2))
+        .set("tokenizer.ggml.add_eos_token", Kv::Bool(true))
+        .set(
+            "tokenizer.ggml.precompiled_charsmap",
+            Kv::Ints((0..90).map(|i| i % 7 * 9).collect()),
+        )
+        .without(&format!("{arch}.attention.head_count_kv"));
+    m.tensors.clear();
+    let mut rng = Rng(11);
+    let mut t = |name: String, ne: &[u64]| {
+        let n: u64 = ne.iter().product();
+        m.tensors.push(Tensor {
+            name,
+            ne: ne.to_vec(),
+            data: (0..n).map(|_| (rng.below(2001) as f32 - 1000.0) / 5000.0).collect(),
+        });
+    };
+    t("token_embd.weight".into(), &[N_EMBD, N_VOCAB]);
+    t("token_types.weight".into(), &[N_EMBD, 2]);
+    let norm = |t: &mut dyn FnMut(String, &[u64]), name: String| {
+        t(format!("{name}.weight"), &[N_EMBD]);
+        t(format!("{name}.bias"), &[N_EMBD]);
+    };
+    norm(&mut t, "token_embd_norm".into());
+    if !rotary {
+        t("position_embd.weight".into(), &[N_EMBD, 256]);
+    }
+    for i in 0..2 {
+        norm(&mut t, format!("blk.{i}.attn_output_norm"));
+        norm(&mut t, format!("blk.{i}.layer_output_norm"));
+        let qkv: &[(&str, [u64; 2])] = if rotary {
+            &[("attn_qkv", [N_EMBD, 96]), ("ffn_gate", [N_EMBD, 64])]
+        } else {
+            &[
+                ("attn_q", [N_EMBD, N_EMBD]),
+                ("attn_k", [N_EMBD, N_EMBD]),
+                ("attn_v", [N_EMBD, N_EMBD]),
+            ]
+        };
+        for (n, ne) in [
+            ("attn_output", [N_EMBD, N_EMBD]),
+            ("ffn_up", [N_EMBD, 64]),
+            ("ffn_down", [64, N_EMBD]),
+        ]
+        .iter()
+        .chain(qkv)
+        {
+            t(format!("blk.{i}.{n}.weight"), ne);
+        }
+    }
+    if head {
+        t("cls.weight".into(), &[N_EMBD, N_EMBD]);
+        t("cls.output.weight".into(), &[N_EMBD, 1]);
+    }
+    m
+}
+
+/// The numbers a text encoder gives for a few texts.
+fn encode(bytes: &[u8]) -> Result<Vec<f32>, String> {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let id = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let p = std::env::temp_dir().join(format!("ocak-hostile-enc-{}-{id}.gguf", std::process::id()));
+    std::fs::write(&p, bytes).unwrap();
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        let e = ocak_engine::text_encoder::TextEncoder::load(&p).map_err(|e| e.to_string())?;
+        let texts = ["tok40 abc zebra".to_string(), "x".into(), "long text ".repeat(100)];
+        if e.is_reranker() {
+            let s = e.score("which one?", &texts).map_err(|e| e.to_string())?;
+            return Ok(s.into_iter().map(|s| s.0).collect());
+        }
+        let v = e.embed(&texts).map_err(|e| e.to_string())?;
+        Ok(v.into_iter().flat_map(|v| v.0).collect())
+    }));
+    std::fs::remove_file(&p).ok();
+    r.unwrap_or_else(|_| Err("panic".into()))
+}
+
+#[test]
+fn text_encoders_run() {
+    for (rotary, unigram, head) in [(false, false, false), (false, true, true), (true, false, false)] {
+        let m = tiny_encoder(rotary, unigram, head);
+        let v = encode(&m.bytes()).unwrap();
+        assert_eq!(v.len(), if head { 3 } else { 3 * N_EMBD as usize });
+        assert!(v.iter().all(|v| v.is_finite()) && v.iter().any(|v| *v != 0.0));
+    }
+}
+
+#[test]
+fn damaged_text_encoders_do_not_crash() {
+    let mut rng = Rng(23);
+    for i in 0..400 {
+        let mut m = tiny_encoder(i % 3 == 0, i % 2 == 0, i % 4 == 1);
+        for _ in 0..1 + rng.below(2) {
+            const EDGE: [u64; 9] = [0, 1, 3, 31, 33, 4096, 1 << 24, i32::MAX as u64, u32::MAX as u64];
+            let e = EDGE[rng.below(EDGE.len())];
+            if rng.below(2) == 0 {
+                let k = rng.below(m.kv.len());
+                m.kv[k].1 = match rng.below(4) {
+                    0 => Kv::Strs(vec!["a".into(); rng.below(80)]),
+                    1 => Kv::Ints((0..rng.below(80)).map(|_| rng.next() as i32).collect()),
+                    2 => Kv::F32(f32::NAN),
+                    _ => Kv::U32(e as u32),
+                };
+            } else {
+                let t = rng.below(m.tensors.len());
+                let ne = vec![1 + e % 40, 1 + rng.next() % 70];
+                m.tensors[t].data.resize((ne[0] * ne[1]) as usize, f32::MAX);
+                m.tensors[t].ne = ne;
+            }
+        }
+        let mut b = m.bytes();
+        if i % 5 == 0 {
+            let at = rng.below(b.len());
+            b[at] ^= 1 << rng.below(8);
+        }
+        assert_ne!(encode(&b).err().as_deref(), Some("panic"), "file {i}");
+    }
+}

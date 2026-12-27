@@ -2,7 +2,7 @@
 use crate::*;
 use ocak_engine::{EngineOptions, NativeEngine};
 use ocak_federation::{hip_probe, HipProbe, LlamaBridgeHandle, ManagedLlamaBridge, MergenBridge, StrataBridge};
-use ocak_gguf::catalog::{is_speech_arch, is_tts_arch, scan, CatalogEntry};
+use ocak_gguf::catalog::{is_encoder_arch, is_speech_arch, is_tts_arch, scan, CatalogEntry};
 use ocak_gguf::preset::Presets;
 use ocak_sysfs::{
     cpu_info, discover_amd_gpu, host_memory, Admission, CpuInfo, GpuDevice, GpuTelemetry, HostMemory, ModelResidencyState,
@@ -38,6 +38,7 @@ pub struct AppState {
     pub(crate) asr: Mutex<Option<(String, ocak_engine::audio::asr::AsrEngine)>>,
     /// Text to speech. Runs on the CPU, so it takes nothing from the VRAM budget.
     pub(crate) tts: Mutex<Option<(String, ocak_engine::audio::tts::TtsEngine)>>,
+    pub(crate) encoder: Mutex<Option<(String, ocak_engine::text_encoder::TextEncoder)>>,
     /// Loaded Qwen3-VL vision encoder, keyed by the decoder model it belongs to.
     pub(crate) vision: Mutex<Option<(String, Arc<ocak_engine::vision::VisionEncoder>)>>,
     /// Hugging Face downloads started from the web UI.
@@ -151,7 +152,7 @@ pub(crate) fn resolve_draft_choice(
 }
 
 pub(crate) fn engine_kind_for(e: &CatalogEntry) -> &'static str {
-    if is_tts_arch(&e.arch) {
+    if is_tts_arch(&e.arch) || is_encoder_arch(&e.arch) {
         "native-cpu"
     } else if ocak_engine::is_native_arch(&e.arch) || is_speech_arch(&e.arch) {
         "native-vulkan"
@@ -246,6 +247,12 @@ impl AppState {
         }
         if e.is_tts() {
             return vec!["speech"];
+        }
+        if e.is_reranker {
+            return vec!["rerank"];
+        }
+        if e.is_encoder() {
+            return vec!["embedding"];
         }
         let mut out = vec!["text"];
         if let Some(mmproj) = self.vision_mmproj(e) {
@@ -522,6 +529,7 @@ impl AppState {
             native: Mutex::new(None),
             asr: Mutex::new(None),
             tts: Mutex::new(None),
+            encoder: Mutex::new(None),
             vision: Mutex::new(None),
             audio: Mutex::new(None),
             downloads: Default::default(),
@@ -653,7 +661,7 @@ impl AppState {
                 // A part of a name means a chat model when there is one.
                 catalog
                     .iter()
-                    .filter(|e| !is_speech_arch(&e.arch) && !is_tts_arch(&e.arch))
+                    .filter(|e| !is_speech_arch(&e.arch) && !is_tts_arch(&e.arch) && !is_encoder_arch(&e.arch) && !e.is_reranker)
                     .find(hit)
                     .or_else(|| catalog.iter().find(hit))
             })
@@ -702,6 +710,13 @@ impl AppState {
             let mut tts = self.tts.lock().await;
             if tts.as_ref().map(|(tid, _)| tid.as_str()) == Some(id) {
                 *tts = None;
+                unloaded = true;
+            }
+        }
+        {
+            let mut enc = self.encoder.lock().await;
+            if enc.as_ref().map(|(eid, _)| eid.as_str()) == Some(id) {
+                *enc = None;
                 unloaded = true;
             }
         }
@@ -897,19 +912,63 @@ impl AppState {
         entry: &CatalogEntry,
         f: impl FnOnce(&mut ocak_engine::audio::tts::TtsEngine) -> Result<T, String>,
     ) -> Result<T, String> {
-        let mut tts = self.tts.blocking_lock();
+        let load = |e: &CatalogEntry| ocak_engine::audio::tts::TtsEngine::load(&e.path, None);
+        self.with_cpu_model(&self.tts, entry, load, f)
+    }
+
+    /// Runs `f` with the text encoder (embeddings or scores), loaded if it is not. Blocks: call it off the async workers.
+    pub(crate) fn with_encoder<T>(
+        &self,
+        entry: &CatalogEntry,
+        f: impl FnOnce(&mut ocak_engine::text_encoder::TextEncoder) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let load = |e: &CatalogEntry| ocak_engine::text_encoder::TextEncoder::load(&e.path);
+        self.with_cpu_model(&self.encoder, entry, load, f)
+    }
+
+    fn with_cpu_model<M, T>(
+        &self,
+        slot: &Mutex<Option<(String, M)>>,
+        entry: &CatalogEntry,
+        load: impl FnOnce(&CatalogEntry) -> Result<M, ocak_engine::EngineError>,
+        f: impl FnOnce(&mut M) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut slot = slot.blocking_lock();
         let state = |id: &str, s| self.governor.blocking_lock().set_state(id, 0, s, Instant::now());
-        if tts.as_ref().map(|(id, _)| id.as_str()) != Some(entry.id.as_str()) {
-            if let Some((old, _)) = tts.take() {
+        if slot.as_ref().map(|(id, _)| id.as_str()) != Some(entry.id.as_str()) {
+            if let Some((old, _)) = slot.take() {
                 state(&old, ModelResidencyState::WarmSleep);
             }
-            let eng = ocak_engine::audio::tts::TtsEngine::load(&entry.path, None).map_err(|e| e.to_string())?;
+            let model = load(entry).map_err(|e| e.to_string())?;
             state(&entry.id, ModelResidencyState::ActiveGpu);
-            *tts = Some((entry.id.clone(), eng));
+            *slot = Some((entry.id.clone(), model));
         }
-        let (_, eng) = tts.as_mut().ok_or("the speech model is not loaded")?;
-        let out = f(eng);
+        let (_, model) = slot.as_mut().ok_or("the model is not loaded")?;
+        let out = f(model);
         self.governor.blocking_lock().touch(&entry.id, Instant::now());
+        out
+    }
+
+    /// Runs `f` with the loaded native engine, when that is `id`. Blocks: call it off the async workers.
+    pub(crate) fn with_native_blocking<T>(
+        &self,
+        id: &str,
+        f: impl FnOnce(&mut NativeEngine) -> Result<T, ocak_engine::EngineError>,
+    ) -> Result<T, String> {
+        let mut guard = self.native.blocking_lock();
+        let Some(active) = guard.as_mut() else {
+            return Err("native engine unloaded before request ran".to_string());
+        };
+        if active.id != id {
+            return Err(format!("model mismatch: requested '{id}' but '{}' is loaded", active.id));
+        }
+        let out = f(&mut active.engine).map_err(|e| {
+            if e.is_device_lost() {
+                self.forget_native_after_device_loss(&mut guard, id);
+            }
+            e.to_string()
+        });
+        self.governor.blocking_lock().touch(id, Instant::now());
         out
     }
 
@@ -1071,6 +1130,13 @@ impl AppState {
     }
 
     pub async fn ensure_bridge(&self, entry: &CatalogEntry) -> Result<String, String> {
+        if entry.is_encoder() {
+            return Err(format!(
+                "`{}` cannot chat; it is for /v1/{}",
+                entry.id,
+                if entry.is_reranker { "rerank" } else { "embeddings" }
+            ));
+        }
         if is_tts_arch(&entry.arch) {
             return Err(format!(
                 "`{}` turns text into speech and cannot chat; send text to /v1/audio/speech",

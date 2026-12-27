@@ -280,6 +280,8 @@ pub struct NativeEngine {
     pub tokenizer: Tokenizer,
     /// The text embedding is the last token's hidden state, not the mean (`pooling_type` 3).
     last_token_embeddings: bool,
+    /// A reranker's prompt with `{query}` and `{document}`, and its `[label][n_embd]` classifier.
+    rerank: Option<(String, Vec<f32>)>,
     exec: Box<dyn Executor>,
     mtp: Option<crate::mtp::MtpDrafter>,
     /// The executor's own MTP drafter (Qwen4) is attached and has verify state.
@@ -723,10 +725,18 @@ impl NativeEngine {
         let linear_export =
             cfg_hybrid && !rec_ok && (turn_snap_arch(&cfg.arch) || cfg.arch == "nemochonk") && exec.export_linear_state()?.is_some();
         let rec_budget = rec_budget_bytes();
+        let rerank = match (g.tensor("cls.output.weight"), g.get_str("tokenizer.chat_template.rerank")) {
+            (Some(t), Some(prompt)) if t.ne[0] == cfg.n_embd as u64 => {
+                let w = g.try_tensor_to_f32(t).map_err(|e| EngineError::Gguf(e.to_string()))?;
+                Some((prompt.to_string(), w))
+            }
+            _ => None,
+        };
         Ok(Self {
             cfg,
             tokenizer,
             last_token_embeddings: g.arch_u64("pooling_type") == Some(3),
+            rerank,
             exec,
             mtp,
             native_mtp,
@@ -1051,6 +1061,54 @@ impl NativeEngine {
         self.scratch_eval(|e| e.embed_text_inner(text))
     }
 
+    /// How well a document answers a query, 0 to 1 (Qwen3-Reranker: the probability of its first label, "yes"), and the
+    /// number of tokens read. The end of a document that does not fit the context is left out.
+    pub fn score_document(&mut self, query: &str, document: &str) -> Result<(f32, usize), EngineError> {
+        let Some((prompt, _)) = &self.rerank else {
+            return Err(EngineError::Unsupported("this model cannot score documents".into()));
+        };
+        let (max, mut doc) = (self.max_ctx, document);
+        let tokens = loop {
+            let text = fill_rerank_prompt(prompt, query, doc);
+            let tokens = self.tokenizer.encode(&text, true, true);
+            if tokens.len() <= max {
+                break tokens;
+            }
+            if doc.is_empty() {
+                return Err(EngineError::Unsupported("the query is longer than the context".into()));
+            }
+            let mut keep = (doc.len() as f64 * (max as f64 / tokens.len() as f64) * 0.95) as usize;
+            while !doc.is_char_boundary(keep) {
+                keep -= 1;
+            }
+            doc = &doc[..keep];
+        };
+        let hidden = self.scratch_eval(|e| e.last_hidden(&tokens))?;
+        let labels = self.rerank.iter().flat_map(|(_, w)| w.chunks_exact(hidden.len()));
+        let logits: Vec<f32> = labels.map(|w| w.iter().zip(&hidden).map(|(w, h)| w * h).sum()).collect();
+        let first = logits.first().copied().unwrap_or(0.0);
+        let score = if logits.len() < 2 {
+            1.0 / (1.0 + (-first).exp())
+        } else {
+            1.0 / logits.iter().map(|l| (l - first).exp()).sum::<f32>()
+        };
+        Ok((score, tokens.len()))
+    }
+
+    fn last_hidden(&mut self, tokens: &[u32]) -> Result<Vec<f32>, EngineError> {
+        self.check_tokens(tokens)?;
+        self.exec.reset_recurrent()?;
+        let _ = self.exec.set_rope_delta(0);
+        let pages = self.alloc_pages(tokens.len().div_ceil(PAGE_TOKENS))?;
+        let out = Out {
+            logits: false,
+            hidden: true,
+        };
+        let res = self.exec.forward_batch(tokens, 0, &pages, out).map(|_| self.exec.hidden().to_vec());
+        self.pager.release(&pages);
+        res
+    }
+
     /// The tokens `embed_text` runs. A text over the context is cut, but keeps its EOS token.
     fn embed_tokens(&self, text: &str) -> Vec<u32> {
         let eos = self.tokenizer.eos().filter(|_| self.tokenizer.add_eos());
@@ -1105,6 +1163,30 @@ impl NativeEngine {
         normalize(&mut sum);
         Ok((sum, tokens.len()))
     }
+}
+
+/// Puts the texts into a reranker's prompt. Special tokens inside them stay plain text.
+fn fill_rerank_prompt(prompt: &str, query: &str, document: &str) -> String {
+    let mut out = String::with_capacity(prompt.len() + query.len() + document.len());
+    let mut rest = prompt;
+    while let Some(at) = rest.find('{') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let (mark, text) = if rest.starts_with("{query}") {
+            ("{query}", query)
+        } else if rest.starts_with("{document}") {
+            ("{document}", document)
+        } else {
+            ("{", "{")
+        };
+        if mark == "{" {
+            out.push('{');
+        } else {
+            out.push_str(&ocak_tok::template::literal(text));
+        }
+        rest = &rest[mark.len()..];
+    }
+    out + rest
 }
 
 /// Scales `v` to length 1.

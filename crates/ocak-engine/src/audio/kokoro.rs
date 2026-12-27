@@ -7,6 +7,7 @@
 use super::conformer::f32s;
 use super::conv::{ada_norm, snake, Conv, Grid};
 use crate::exec::EngineError;
+use crate::text_encoder::{attention, gelu, Norm};
 use ocak_gguf::GgufFile;
 use ocak_tok::tts::{TtsDict, TtsTemplate};
 use rayon::prelude::*;
@@ -51,44 +52,6 @@ fn conv(g: &GgufFile, name: &str, inp: usize, out: usize) -> Result<Conv, Engine
 fn linear(g: &GgufFile, name: &str, inp: usize, out: usize) -> Result<Conv, EngineError> {
     let w = f32s(g, &format!("{name}.weight"), inp * out)?;
     Ok(Conv::new(&w, f32s(g, &format!("{name}.bias"), out)?, out, inp, 1))
-}
-
-/// LayerNorm over the channels of every step.
-struct Norm {
-    w: Vec<f32>,
-    b: Vec<f32>,
-    eps: f32,
-}
-
-impl Norm {
-    fn load(g: &GgufFile, w: &str, b: &str, d: usize, eps: f32) -> Result<Self, EngineError> {
-        Ok(Self {
-            w: f32s(g, w, d)?,
-            b: f32s(g, b, d)?,
-            eps,
-        })
-    }
-
-    fn run(&self, x: &mut Grid) {
-        let mut mean = vec![0f32; x.len];
-        for r in x.x.chunks_exact(x.len) {
-            mean.iter_mut().zip(r).for_each(|(m, v)| *m += v);
-        }
-        let n = 1.0 / x.ch as f32;
-        mean.iter_mut().for_each(|m| *m *= n);
-        let mut k = vec![0f32; x.len];
-        for r in x.x.chunks_exact(x.len) {
-            for ((k, v), m) in k.iter_mut().zip(r).zip(&mean) {
-                *k += (v - m) * (v - m);
-            }
-        }
-        k.iter_mut().for_each(|k| *k = 1.0 / (*k * n + self.eps).sqrt());
-        x.each_row(|c, r| {
-            for ((v, m), k) in r.iter_mut().zip(&mean).zip(&k) {
-                *v = (*v - m) * k * self.w[c] + self.b[c];
-            }
-        });
-    }
 }
 
 /// The phoneme encoder.
@@ -156,7 +119,10 @@ impl Bert {
         self.norm.run(&mut x);
         let mut x = self.proj.run(&x, 0, 1);
         for _ in 0..BERT_LAYERS {
-            let mut y = self.o.run(&self.attention(&x), 0, 1);
+            let mut y = {
+                let (q, k, v) = (self.q.run(&x, 0, 1), self.k.run(&x, 0, 1), self.v.run(&x, 0, 1));
+                self.o.run(&attention(&q, &k, &v, BERT_HEADS), 0, 1)
+            };
             y.add(&x);
             self.n1.run(&mut y);
             let mut f = self.up.run(&y, 0, 1);
@@ -167,43 +133,6 @@ impl Bert {
         }
         x
     }
-
-    fn attention(&self, x: &Grid) -> Grid {
-        let (q, k, v) = (self.q.run(x, 0, 1), self.k.run(x, 0, 1), self.v.run(x, 0, 1));
-        let (n, hd) = (x.len, BERT_D / BERT_HEADS);
-        let mut out = Grid::new(BERT_D, n);
-        out.x.par_chunks_mut(hd * n).enumerate().for_each(|(h, o)| {
-            let part = |g: &Grid| Grid {
-                ch: hd,
-                len: n,
-                x: g.x[h * hd * n..][..hd * n].to_vec(),
-            };
-            let (q, k, v) = (part(&q), part(&k), part(&v));
-            // Scores `[key][query]`, then a softmax over the keys.
-            let mut s = Conv::from_fn(n, hd, 1, Vec::new(), |t, c, _| k.row(c)[t]).run(&q, 0, 1);
-            let mut max = vec![f32::MIN; n];
-            for r in s.x.chunks_exact(n) {
-                max.iter_mut().zip(r).for_each(|(m, v)| *m = m.max(*v));
-            }
-            let scale = 1.0 / (hd as f32).sqrt();
-            let mut total = vec![0f32; n];
-            for r in s.x.chunks_exact_mut(n) {
-                for ((v, m), t) in r.iter_mut().zip(&max).zip(&mut total) {
-                    *v = ((*v - m) * scale).exp();
-                    *t += *v;
-                }
-            }
-            for r in s.x.chunks_exact_mut(n) {
-                r.iter_mut().zip(&total).for_each(|(v, t)| *v /= t);
-            }
-            o.copy_from_slice(&Conv::from_fn(hd, n, 1, Vec::new(), |c, t, _| v.row(c)[t]).run(&s, 0, 1).x);
-        });
-        out
-    }
-}
-
-fn gelu(x: f32) -> f32 {
-    0.5 * x * (1.0 + ((2.0 / PI).sqrt() * (x + 0.044715 * x * x * x)).tanh())
 }
 
 fn sigmoid(x: f32) -> f32 {

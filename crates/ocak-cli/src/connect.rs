@@ -66,6 +66,7 @@ fn is_chat(id: &str, arch: &str) -> bool {
     ) && !lower.contains("dflash")
         && !lower.starts_with("mtp-")
         && !lower.contains("embed")
+        && !lower.contains("rerank")
         && !ocak_gguf::catalog::is_speech_model(id, arch)
 }
 
@@ -647,6 +648,7 @@ mod tests {
         assert!(!is_chat("dflash-Muse-Glimmer", "dflash"));
         assert!(!is_chat("LFM3-1.7B-DFlash2-Q4_0", ""));
         assert!(!is_chat("nomic-embed-text-v1.5", "nomic-bert"));
+        assert!(!is_chat("qwen3-reranker-0.6b", "qwen3"));
         assert!(is_chat("RVN-IQ2_S-mtp", "qwen35"));
     }
 

@@ -28,7 +28,7 @@ https://github.com/user-attachments/assets/a656eda9-a26e-41b3-9249-a7a4ffdd46f0
 - **Own GPU kernels.** 130+ GLSL compute shaders (int8 dot-product matmuls, flash attention,
   split-K decode attention, fused norms, MoE dispatch) driven through raw Vulkan (`ash`). One
   GPU submit per generated token.
-- **Wide model support.** 45 architectures: dense, mixture-of-experts, hybrid (Gated DeltaNet, Mamba2, short convolutions) and
+- **Wide model support.** 47 architectures: dense, mixture-of-experts, hybrid (Gated DeltaNet, Mamba2, short convolutions) and
   looped models, with image, audio and speech input, and speech output ([list](#supported-models)). 24 weight formats on the GPU, from `F32`
   down to `Q2_0`, 1.58-bit `PTQ1_0` and `MXFP4`.
 - **Speculative decoding.** Native NextN MTP draft heads (Qwen, GigaChat 4), DFlash / DFlash-2 block-diffusion drafters (Muse Glimmer, LFM3 1.7B), and lossless prompt-lookup (including adaptive `3–7`-token drafting on pure-attention models and lossless Mamba-2 state rollback on Nemotron-H / Cascade-3 / Bolt), all verified to be lossless (greedy output is identical with speculation on and off, and sampled DFlash-2 uses exact rejection sampling).
@@ -37,7 +37,7 @@ https://github.com/user-attachments/assets/a656eda9-a26e-41b3-9249-a7a4ffdd46f0
   sliding-window layers use a small per-sequence ring instead of a full-context pool (Gemma 4 12B
   runs 31k+ tokens on 12 GB; `OCAK_SWA_POOL=0` disables it), and Qwen4-35B-A3B reaches up to
   531k tokens (Q8 KV) on 12 GB with raw indexer keys in GTT.
-- **API server.** OpenAI chat / completions / embeddings / audio, Anthropic Messages (with prompt-cache usage reporting: `cache_read_input_tokens` / `cache_creation_input_tokens` and OpenAI `prompt_tokens_details.cached_tokens`), streaming, document attachments
+- **API server.** OpenAI chat / completions / embeddings / audio, reranking, Anthropic Messages (with prompt-cache usage reporting: `cache_read_input_tokens` / `cache_creation_input_tokens` and OpenAI `prompt_tokens_details.cached_tokens`), streaming, document attachments
   (PDF, Office, OpenDocument, EPUB, RTF, HTML, text), tool calling (incl. forced `tool_choice`), JSON mode, reasoning budgets, continuous batching of
   up to 8 requests, Prometheus metrics, a web dashboard and a terminal monitor.
 - **Web UI.** Chat with streaming, image / audio / document attachments and a microphone, a model menu, per-model
@@ -47,7 +47,7 @@ https://github.com/user-attachments/assets/a656eda9-a26e-41b3-9249-a7a4ffdd46f0
 
 ## Supported models
 
-**45 model architectures run natively**, from 0.6B models for old laptops to a 95B mixture-of-experts on a 12 GB card with 32 GB of RAM:
+**47 model architectures run natively**, from 0.6B models for old laptops to a 95B mixture-of-experts on a 12 GB card with 32 GB of RAM:
 
 | | Models |
 | :--- | :--- |
@@ -59,6 +59,7 @@ https://github.com/user-attachments/assets/a656eda9-a26e-41b3-9249-a7a4ffdd46f0
 | **Mistral** | Mistral 5 / NemoChonk Nano 95B · Mistral Small 3.1, 3.2 · Ministral 3 · Devstral |
 | **Liquid AI** | LFM3 1.7B · LFM2.5 (2.6B, 8B-A1B, 24B-A2B) |
 | **DeepSeek, GLM, Kimi** | DeepSeek V2, V3, R1 · GLM-4 to GLM-4.7, GLM-4.7-Flash · Kimi-K2 |
+| **Embeddings and rerankers** | Qwen3-Embedding, Qwen3-Reranker · BGE, bge-m3, bge-reranker-v2-m3 · MiniLM · Nomic Embed · Granite Embedding |
 | **And more** | Kokoro 82M 🔊 · Cohere Transcribe 2.0 🎤 · GigaChat 4 37B · Raon-1 mini · ZAYA1, ZAYA1.5 8B · Flint 1.1 40B · SenseNova Loop 9B · Relic-Y2K 20B · Spark X2.5, X2.6 · MiniCPM5 · Phi-3, 3.5, 4 · OLMo 2 · Bienenelfe · Xing4.0 · Inkling-2-Mini, Neutrino-2 · Nanbeige4.3 · Ornith · RVN · Ternary-Bonsai |
 
 🖼️ image input · 🎤 audio input (Gemma 4: E2B, E4B and 12B) · 🔊 text to speech

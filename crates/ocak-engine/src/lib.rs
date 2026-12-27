@@ -50,6 +50,7 @@ pub mod stop;
 #[cfg(feature = "vulkan")]
 mod submit_pace;
 pub mod swa_pool;
+pub mod text_encoder;
 pub mod vision;
 pub mod vision_gemma;
 #[cfg(feature = "vulkan")]

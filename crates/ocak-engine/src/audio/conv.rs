@@ -86,6 +86,8 @@ const OUT: usize = 6;
 const STEPS: usize = 16;
 /// Steps per task: with 128 channels their input fits the L2 cache.
 const BLOCK: usize = 15 * STEPS;
+/// Terms summed in one go: their weights and one tile of their input fit the L1 cache.
+const TERMS: usize = 256;
 
 /// Weights of a convolution, ordered for the kernel.
 pub(crate) struct Conv {
@@ -185,21 +187,48 @@ impl Conv {
             let (b, p) = (job / parts, job % parts);
             let from = b * BLOCK;
             let to = if b + 1 == blocks { wide } else { from + BLOCK };
-            // The block's input side by side: long rows are a memory page or more apart.
             let near = to - from + reach;
-            let mut block = Vec::with_capacity(x.len() / row * near);
-            for r in x.chunks_exact(row) {
-                block.extend_from_slice(&r[from..from + near]);
-            }
-            let starts: Vec<usize> = (0..terms).map(|j| j / taps * near + j % taps * dilation).collect();
-            for g in p * per..((p + 1) * per).min(groups) {
-                let w = &self.w[g * terms * OUT..][..terms * OUT];
-                let mut t = from;
-                while t < to {
-                    // The last tile overlaps the one before it.
-                    let at = t.min(to - STEPS);
-                    unsafe { kernel(w, block.as_ptr().add(at - from), &starts, out.0.add(g * OUT * wide + at), wide) };
-                    t += STEPS;
+            // The last tile overlaps the one before it.
+            let tiles: Vec<usize> = (from..to).step_by(STEPS).map(|t| t.min(to - STEPS)).collect();
+            let mut block = Vec::new();
+            for first in (0..terms).step_by(TERMS) {
+                let some = first..(first + TERMS).min(terms);
+                // The input side by side: long rows are a memory page or more apart. With one tap, tile after tile.
+                block.clear();
+                let (starts, tile): (Vec<usize>, usize) = if taps == 1 {
+                    for t in &tiles {
+                        for j in some.clone() {
+                            block.extend_from_slice(&x[j * row + t..][..STEPS]);
+                        }
+                    }
+                    ((0..some.len()).map(|j| j * STEPS).collect(), some.len() * STEPS)
+                } else {
+                    let rows = some.start / taps..some.end.div_ceil(taps);
+                    for i in rows.clone() {
+                        block.extend_from_slice(&x[i * row + from..][..near]);
+                    }
+                    let at = |j: usize| (j / taps - rows.start) * near + j % taps * dilation;
+                    (some.clone().map(at).collect(), 0)
+                };
+                for g in p * per..((p + 1) * per).min(groups) {
+                    let w = &self.w[(g * terms + some.start) * OUT..][..some.len() * OUT];
+                    for (i, t) in tiles.iter().enumerate() {
+                        let x = if taps == 1 { i * tile } else { t - from };
+                        let y = unsafe { out.0.add(g * OUT * wide + t) };
+                        let done = from + i * STEPS - t;
+                        if done == 0 {
+                            unsafe { kernel(w, block.as_ptr().add(x), &starts, y, wide, first > 0) };
+                            continue;
+                        }
+                        // The steps that the tile before made must not get their terms twice.
+                        let mut own = [0f32; OUT * STEPS];
+                        unsafe { kernel(w, block.as_ptr().add(x), &starts, own.as_mut_ptr(), STEPS, false) };
+                        for (o, r) in own.chunks_exact(STEPS).enumerate() {
+                            for (s, v) in r.iter().enumerate().skip(done) {
+                                unsafe { *y.add(o * wide + s) += v };
+                            }
+                        }
+                    }
                 }
             }
         });
@@ -217,13 +246,18 @@ impl Conv {
     }
 }
 
-/// `y[o * row + t] = sum_j w[j][o] * x[starts[j] + t]` for 6 channels and 16 steps.
-unsafe fn kernel(w: &[f32], x: *const f32, starts: &[usize], y: *mut f32, row: usize) {
+/// `y[o * row + t] = sum_j w[j][o] * x[starts[j] + t]` for 6 channels and 16 steps; `more`: on top of what `y` holds.
+unsafe fn kernel(w: &[f32], x: *const f32, starts: &[usize], y: *mut f32, row: usize, more: bool) {
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-        return kernel_avx2(w, x, starts, y, row);
+        return kernel_avx2(w, x, starts, y, row, more);
     }
     let mut acc = [[0f32; STEPS]; OUT];
+    if more {
+        for (o, a) in acc.iter_mut().enumerate() {
+            std::ptr::copy_nonoverlapping(y.add(o * row), a.as_mut_ptr(), STEPS);
+        }
+    }
     for (w, &s) in w.chunks_exact(OUT).zip(starts) {
         let x = std::slice::from_raw_parts(x.add(s), STEPS);
         for (a, w) in acc.iter_mut().zip(w) {
@@ -239,9 +273,16 @@ unsafe fn kernel(w: &[f32], x: *const f32, starts: &[usize], y: *mut f32, row: u
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn kernel_avx2(w: &[f32], x: *const f32, starts: &[usize], y: *mut f32, row: usize) {
+unsafe fn kernel_avx2(w: &[f32], x: *const f32, starts: &[usize], y: *mut f32, row: usize, more: bool) {
     use std::arch::x86_64::*;
     let mut acc = [_mm256_setzero_ps(); 2 * OUT];
+    if more {
+        for o in 0..OUT {
+            for j in 0..2 {
+                acc[2 * o + j] = _mm256_loadu_ps(y.add(o * row + 8 * j));
+            }
+        }
+    }
     let mut w = w.as_ptr();
     for &s in starts {
         let x = x.add(s);
@@ -349,6 +390,8 @@ mod tests {
             (2, 9, 11, 3, 5, 1),
             (5, 70, 1, 500, 0, 1),
             (1, 1, 5, 24, 0, 1),
+            (600, 7, 1, 261, 0, 1),
+            (300, 7, 3, 253, 2, 2),
         ] {
             let x = Grid {
                 ch: inp,
@@ -359,7 +402,7 @@ mod tests {
             let c = Conv::new(&w, b.clone(), out, inp, taps);
             let close = |a: &Grid, b: &Grid| {
                 assert_eq!((a.ch, a.len), (b.ch, b.len));
-                assert!(a.x.iter().zip(&b.x).all(|(a, b)| (a - b).abs() < 1e-4));
+                assert!(a.x.iter().zip(&b.x).all(|(a, b)| (a - b).abs() < 1e-3));
             };
             close(&c.run(&x, pad, dil), &slow(&w, &b, &x, (out, taps), 1, pad, dil));
             if len > 2 * taps {

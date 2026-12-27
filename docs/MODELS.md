@@ -1,6 +1,6 @@
 # Supported models
 
-The 45 architectures Ocak runs natively, by the `general.architecture` name in the GGUF file, with the models each was made for and
+The 47 architectures Ocak runs natively, by the `general.architecture` name in the GGUF file, with the models each was made for and
 notes on its features, backends and limits. The short list is in the [README](../README.md#supported-models); speeds are in
 [BENCHMARKS.md](BENCHMARKS.md).
 
@@ -24,7 +24,7 @@ notes on its features, backends and limits. The short list is in the [README](..
 | `phi3` | Phi-3 / Phi-3.5 mini, Phi-4 (14B), Phi-4-mini | fused QKV and gate/up, LongRoPE |
 | `olmo2` | OLMo 2 0425 1B (and larger) | no pre-norms, whole-vector QK-norm; Vulkan, HIP and CPU |
 | `gemma2` | Gemma 2 2B / 9B (27B not supported) | attention and final logit soft-caps, local/global alternation; Vulkan, HIP and CPU |
-| `llama`, `qwen2`, `qwen3` | MiniCPM5, Llama, Qwen2, Qwen3 (0.6B-32B dense) | dense GQA, QK-norm; Qwen3-Embedding works on `/v1/embeddings` |
+| `llama`, `qwen2`, `qwen3` | MiniCPM5, Llama, Qwen2, Qwen3 (0.6B-32B dense) | dense GQA, QK-norm; Qwen3-Embedding works on `/v1/embeddings`, Qwen3-Reranker (GGUFs with `cls.output`) on `/v1/rerank` |
 | `lfm2`, `lfm3` | LFM2.5-2.6B, LFM3-1.7B | short convolutions + attention. LFM3 1.7B answers about 20% faster on Vulkan (greedy, Q4_K_M; more on code and JSON, nothing on stories) with its drafter next to it: `LFM3-1.7B-DFlash2-Q4_0.gguf` from `LiquidAI/LFM3-1.7B-DFlash2-GGUF` |
 | `lfm2moe` | LFM2.5-8B-A1B (32 experts, 4 used), LFM2.5-24B-A2B (64 experts) | LFM2 with leading dense layers, then a sigmoid router with selection bias; tool calls in the model's own Python-style format; Vulkan, HIP and CPU |
 | `spark2_5` | iFlytek Spark X2.5 / X2.6 (1.7B, 4B) | 512-token sliding-window layers + global layers with RoPE on a quarter of each head, per-head sigmoid output gate, gated GELU, native tool calling; Vulkan and CPU (HIP falls back to Vulkan) |
@@ -47,5 +47,7 @@ notes on its features, backends and limits. The short list is in the [README](..
 | `parakeet` | NVIDIA Parakeet TDT (GGUFs with `stt.parakeet.*` metadata, e.g. `parakeet-tdt-0.6b-v3`; made for v3) | speech to text in 25 European languages (no Turkish) with timestamps; finds the language itself and does not report it; the fastest speech model here; one file, no projector; Vulkan and CPU. CTC, RNN-T and streaming variants are refused |
 | `cohere_v2` | Cohere Transcribe 2.0 and 2.0 nano (GGUFs with `stt.cohere_v2.*` metadata, e.g. `handy-computer/cohere-transcribe-2.0-nano-gguf`) | speech to text in 14 languages (Arabic, Chinese, Dutch, English, French, German, Greek, Italian, Japanese, Korean, Polish, Portuguese, Spanish, Vietnamese; no Turkish) with timestamps; without `language` it finds the language itself and does not report it; verbatim transcripts only; one file, no projector; Vulkan and CPU |
 | `kokoro` | Kokoro 82M ([`ggml-org/Kokoro-82M-GGUF`](https://huggingface.co/ggml-org/Kokoro-82M-GGUF): `Kokoro-82M-F32.gguf` and its `mmproj` file, in the same folder) | text to speech (`/v1/audio/speech`, `ocak tts`, "Read aloud" in the web UI) with 54 voices, 24 kHz. Reads English text, with American (`a..`) and British (`b..`) voices. Voices of other languages (Spanish, French, Hindi, Italian, Japanese, Portuguese, Chinese; no Turkish) only read phonemes. Always on the CPU, so it takes no VRAM from the chat model: 7x real time on a Ryzen 5 5600, about 0.9 GB of RAM |
+| `bert` | text encoders: MiniLM, BGE, bge-m3, multilingual E5, Arctic Embed, Granite Embedding (30M, 107M); rerankers such as bge-reranker-v2-m3 and ms-marco-MiniLM | embeddings (`/v1/embeddings`) or scores (`/v1/rerank`). Always on the CPU, so they take no VRAM from the chat model; weights are unpacked to 32-bit floats (bge-m3: about 1.2 GB of RAM). Tested: MiniLM-L6, bge-m3, both Granite models, bge-reranker-v2-m3, ms-marco-MiniLM-L6. Several GGUFs of BERT rerankers (ms-marco) were converted without the `cls.weight` layer and give useless scores in every program; Ocak says so when it loads one |
+| `nomic-bert` | Nomic Embed Text v1.5 | embeddings, on the CPU. The version with experts (v2) is refused |
 
 Other architectures can be served through a managed `llama-server` bridge.

@@ -236,6 +236,11 @@ fn sanitize_content(_role: &str, text: &str) -> String {
     s
 }
 
+/// `text` for a prompt of our own: `Tokenizer::encode` finds no special tokens in it.
+pub fn literal(text: &str) -> String {
+    sanitize_content("user", text)
+}
+
 /// `str::trim` that also trims whitespace just inside a literal fence, dropping an emptied fence.
 fn trim_fenced(v: &str) -> String {
     use crate::tokenizer::{LITERAL_CLOSE, LITERAL_OPEN};

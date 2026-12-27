@@ -2,8 +2,8 @@
 //! behind `asr::AsrEngine`. Audio output: `tts`. Gemma 4 (`gemma`) takes audio in chat messages.
 pub mod asr;
 pub mod cohere;
-mod conformer;
-mod conv;
+pub(crate) mod conformer;
+pub(crate) mod conv;
 pub mod decode;
 mod encoder;
 pub mod gemma;

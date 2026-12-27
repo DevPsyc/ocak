@@ -243,11 +243,18 @@ Decided against, or not possible here, with the reason:
   GPU against CPU: `audio::cohere::tests::gpu_matches_cpu` with `OCAK_TEST_COHERE_MODEL`. Not done: the "clean" transcript
   style, word times and the 10 ms boundary head.
 - **Kokoro (`kokoro`)**: `audio/kokoro.rs` (phoneme encoder, prosody, vocoder), `audio/conv.rs` (AVX2 convolutions, also used as
-  matrix products) and `audio/tts.rs` (cutting the text, WAV). English becomes phonemes in the model's own `tts` template with
+  matrix products, there and in `text_encoder.rs`) and `audio/tts.rs` (cutting the text, WAV). English becomes phonemes in the model's own `tts` template with
   its dictionaries; `ocak_tok::tts` has llama.cpp's three functions for that. Checked against llama.cpp fd36a77: the same phonemes on
   5302 of 5308 lines of documentation text (the other 6 all have the unknown word "KleidiAI"), the same number of samples,
   and waveforms that differ less than those of llama.cpp with and without its random noise. Qwen3-ASR writes the same words for both.
   Not done: text in other languages, MP3, a GPU version.
+- **Text encoders (`bert`, `nomic-bert`)**: `text_encoder.rs` on the matrix products of `audio/conv.rs`, and the WordPiece and
+  unigram tokenizers in `ocak_tok::encoder_vocab`. Checked against llama.cpp fd36a77: cosine 1.0000 on F16 files, 0.999 on Q8_0
+  (llama.cpp also rounds the activations there). WordPiece gives the same tokens as Hugging Face's `tokenizers` on 455 KB
+  of docs and random text in many scripts, where llama.cpp differs on some accents; unigram the same as llama.cpp. Pairs of texts are
+  joined as in training (second token type, end marks), which llama.cpp leaves out for BERT: ms-marco-MiniLM-L6 gives the
+  scores on its model card (8.604 and -4.310; card 8.607 and -4.320). Not done: a GPU version, `jina-bert-v2`, ModernBERT.
+- **Qwen3-Reranker**: `NativeEngine::score_document`, the classifier on the last hidden state of the file's own rerank prompt.
 - **Qwen3-MoE (`qwen3moe`)**: runs on Vulkan (decode, prefill, slots, prompt-lookup drafts) and the CPU executor;
   `--backend hip` loads it on Vulkan because the HIP graph executor has no routed-experts path. On a 12 GB card the
   experts of the last N layers (N from free VRAM, `OCAK_N_CPU_MOE` overrides) stay in host-visible memory and are

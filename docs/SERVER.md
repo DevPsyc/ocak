@@ -18,11 +18,12 @@ All options and environment variables are listed in [CONFIGURATION.md](CONFIGURA
 
 | Method | Path | Purpose |
 | :--- | :--- | :--- |
-| `GET` | `/v1/models` | Models found in the models directory; `aliases` are the other names from the [preset file](CONFIGURATION.md#aliases); `ocak.max_ctx` is the context the resident model is actually served with (clamped to free VRAM at load), `null` for the others; `ocak.modalities` lists the inputs it takes (`text`, `image`, `audio`; `speech` for a text-to-speech model, `embedding` and `rerank` for text encoders) |
+| `GET` | `/v1/models` | Models found in the models directory; `aliases` are the other names from the [preset file](CONFIGURATION.md#aliases); `ocak.max_ctx` is the context the resident model is actually served with (clamped to free VRAM at load), `null` for the others; `ocak.modalities` lists the inputs it takes (`text`, `image`, `audio`; `speech` for a text-to-speech model, `embedding` and `rerank` for text encoders, `decisions` for decision models) |
 | `POST` | `/v1/chat/completions` | OpenAI chat (streaming, tools, JSON mode, reasoning) |
 | `POST` | `/v1/completions` | OpenAI legacy completions (raw prompt, streaming) |
 | `POST` | `/v1/embeddings` | L2-normalised embeddings, pooled as the model file says (Qwen3-Embedding: the last token; chat models: the mean over the text). Up to 256 texts, each cut to the model's context; `dimensions` and `encoding_format` (`float`, `base64`) work as in the OpenAI API |
 | `POST` | `/v1/rerank` | Scores documents for a query, best first (also at `/rerank` and `/v2/rerank`), as in the Jina and Cohere APIs: `query`, `documents` (up to 1000 texts, or objects with a `text`), `top_n`, `return_documents`; without `model` the first reranker is used. Scores go from 0 to 1; `raw_scores: true` gives the number a `bert` model makes itself. With `texts` in place of `documents` the reply is that of text-embeddings-inference (`[{index, score}]`, `return_text`) |
+| `POST` | `/v1/systemone` | Typed answers of a [decision model](#decisions) about a text: a choice, a score or yes/no, with probabilities |
 | `POST` | `/v1/audio/transcriptions` | Speech to text with Whisper, Parakeet, Cohere Transcribe or Qwen3-ASR (multipart `file` or a raw body of up to 64 MB and 2 hours; WAV, MP3, FLAC, Ogg Vorbis / Opus, M4A / AAC, ALAC, WebM). Fields: `model` (`whisper-1` picks an installed Whisper), `language` (two-letter code, Whisper and Cohere Transcribe; detected when missing) and `response_format`: `json`, `text`, `verbose_json`, `srt` or `vtt`. Gemma 4 takes audio in chat messages instead |
 | `POST` | `/v1/audio/speech` | Text to speech with Kokoro, as in the OpenAI API: `input` (up to 100,000 characters), `voice` (`af_heart` when missing; `heart` and OpenAI's names work too), `speed` (0.25 to 4), `response_format` `wav` (default) or `pcm` (16-bit mono, 24 kHz). There is no MP3, Opus, AAC or FLAC encoder: requests for those get WAV, with `Content-Type: audio/wav`. `pcm` is sent while it is made (first sound after about 0.5 s), WAV with `"stream": true`. `model` can be `tts-1` |
 | `GET` | `/v1/audio/voices` | Voices of the text-to-speech model, the default first |
@@ -225,6 +226,36 @@ run one request at a time; further requests queue.
 
 **Errors.** OpenAI routes return `{"error": {"message", "type", "code"}}`, the Anthropic route
 returns `{"type": "error", "error": {"type", "message"}}`. Request bodies may be up to 64 MB.
+
+### Decisions
+
+Decision models answer typed questions about a text by reading the probabilities of a few label tokens. They write nothing,
+so an answer takes one pass over the prompt: about 30 ms per question for a short text with a 2B model on an RX 6700 XT.
+`/v1/systemone` follows TypeSafe's System One API, as llama.cpp's server does:
+
+```bash
+curl http://127.0.0.1:8090/v1/systemone -H 'Content-Type: application/json' -d '{
+  "state": "The app crashed while paying and I was charged twice. I want my money back!",
+  "questions": {
+    "team": { "type": "choice", "instructions": "Which team should handle this?",
+              "criteria": { "billing": "Payments and refunds", "tech": "Bugs and logins", "sales": null } },
+    "urgency": { "type": "score", "instructions": "How urgent is it?",
+                 "criteria": ["not urgent", "can wait a day", "right now"] },
+    "refund": { "type": "noul", "instructions": "Does the customer want a refund?" }
+  }
+}'
+```
+
+- `state` is a text, or any JSON object or array.
+- `choice` picks one option (up to 52 to 255, by model), `score` gives a level (2 to 10 levels, lowest first), and `noul` the
+  probability of yes; its `criteria` may describe `true` and `false`.
+- `answers` has `choice` or `score` with `probabilities` and a `confidence` from 0 to 1, or `noul`.
+- Without `model` the first decision model is used. `score_readout` (`median`, `mean`, `argmax`) works for d1.
+- Every question is read on its own. d1 models were trained with up to 16 questions in one pass, so llama.cpp's answers for
+  several questions differ a little unless it is sent `"set_size": 1`.
+- Models that read their prompt in both directions (d1, T-Decision, pplx-decider, Nemotron Decision) take it in one
+  piece: up to 4096 tokens per question, fewer when VRAM is short. They cannot chat, and do not run on HIP.
+- Not supported: images and audio, and d1's `number`, `box`, `boxes`, `multiple` and `abstain_below`.
 
 ## Security
 

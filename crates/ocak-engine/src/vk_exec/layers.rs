@@ -1068,6 +1068,10 @@ impl VkExec {
                             );
                             rec.barrier();
                         }
+                        let causal_layer = self.cfg.both_ways == BothWays::FullLayers && *sliding_window > 0;
+                        if causal_layer {
+                            rec.set_attn_vis_end(0);
+                        }
                         if self.denoising && *sliding_window > 0 {
                             // Every row of a canvas has the window of the first (rounded to whole pages), so the keys
                             // before it are cut off by starting there.
@@ -1198,6 +1202,7 @@ impl VkExec {
                             rec.finish_attn_merges();
                         }
                     }
+                    rec.set_attn_vis_end(self.image_vis_end);
                     rec.set_attn_sinks(None);
                     rec.barrier();
                     if *gated_q || attn_gate_w.is_some() {

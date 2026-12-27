@@ -1,5 +1,5 @@
 use crate::canvas::{CanvasGuess, CanvasStep};
-use crate::config::{LayerKind, ModelConfig, PrismHadamardConfig};
+use crate::config::{BothWays, LayerKind, ModelConfig, PrismHadamardConfig};
 use crate::exec::{EngineError, Executor, Out, SlotStep};
 use crate::expert_cache::copy_experts_first;
 use crate::fit::{CpuSplit, Rates};
@@ -20,7 +20,8 @@ use canvas::Canvas;
 use kv::{dequant_q8_words, quant_q8_words};
 use layers::pre_norm;
 #[cfg(test)]
-use load::moe_prefill_batch;
+#[cfg(test)]
+use load::fit_prefill_batch;
 use load::{qk_norm_dims, upload_f32, upload_weight};
 use lora::MaskLora;
 
@@ -56,6 +57,8 @@ const PREFILL_BATCH_TIGHT: usize = 256;
 /// all of them to VRAM once per batch. RX 6700 XT, 2.5K-token prompts, 256 -> 1024 -> 2048: Qwen3-30B-A3B 397 -> 963 ->
 /// 1173 tok/s, MiniCPM5-15B-A2.5B 1764 -> 2336 -> 2418. Dense models gain nothing.
 const PREFILL_BATCH_MOE: usize = 2048;
+/// Longest prompt of a model that reads it both ways, VRAM permitting.
+const PREFILL_BATCH_BOTH_WAYS: usize = 4096;
 /// VRAM left free next to the batch buffers of a MoE model.
 const PREFILL_BATCH_MARGIN: u64 = 384 << 20;
 /// Most layers recorded per queue submit during batched prefill; `SubmitPacer` lowers it as the context grows.
@@ -618,6 +621,21 @@ impl Executor for VkExec {
             offset += chunk.len();
         }
         Ok(())
+    }
+
+    fn both_ways_max(&self) -> usize {
+        self.prefill_max
+    }
+
+    fn forward_both_ways(&mut self, tokens: &[u32], page_table: &[u32], out: Out) -> Result<(), EngineError> {
+        if tokens.len() > self.prefill_max || page_table.len() > self.max_pages {
+            return Err(EngineError::Context(format!("{} tokens do not fit one batch", tokens.len())));
+        }
+        self.upload_pt(page_table)?;
+        self.image_vis_end = tokens.len() as u32;
+        let r = self.forward_batch_chunk(tokens, 0, out, None);
+        self.image_vis_end = 0;
+        r
     }
 
     fn collects_hiddens(&self) -> bool {

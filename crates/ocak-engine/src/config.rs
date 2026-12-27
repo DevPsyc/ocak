@@ -151,6 +151,17 @@ impl MoeConfig {
     }
 }
 
+/// Which attention layers of a decision model see the tokens after a position too (`attention.causal` false). Such a
+/// prompt has to run as one batch, and the model cannot write text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BothWays {
+    #[default]
+    No,
+    All,
+    /// Not those with a sliding window.
+    FullLayers,
+}
+
 /// How a model with masked-diffusion training drafts (`ModelConfig::mask_drafts`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MaskDrafts {
@@ -217,6 +228,8 @@ pub struct ModelConfig {
     pub attn_temp: Option<(f32, usize)>,
     /// Set for a causal model that can also fill in a block of mask tokens (Nemotron-Labs-Diffusion): it drafts for itself.
     pub mask_drafts: Option<MaskDrafts>,
+    /// How a prompt is read that is only read (`NativeEngine::prompt_logits`).
+    pub both_ways: BothWays,
     /// Set for a model that writes a block of tokens at once (DiffusionGemma).
     pub canvas: Option<CanvasConfig>,
     /// Per-layer output multiplier (`layer_output_scale`, Gemma 4); empty when absent.
@@ -1064,6 +1077,12 @@ impl ModelConfig {
             rope_yarn_factors,
             attn_temp: attn_temp(g, &arch),
             mask_drafts: mask_drafts(g),
+            both_ways: match (g.arch_bool("attention.causal"), arch.as_str()) {
+                _ if g.arch_str("decision.type").is_none() => BothWays::No,
+                (Some(false), "lfm3") => BothWays::FullLayers,
+                (Some(false), _) => BothWays::All,
+                _ => BothWays::No,
+            },
             canvas,
             n_deepstack: g.arch_u64("n_deepstack_layers").unwrap_or(0) as usize,
             rope_sections: g

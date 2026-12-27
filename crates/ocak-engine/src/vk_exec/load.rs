@@ -2,11 +2,11 @@
 
 use super::*;
 
-/// Prefill batch of a MoE model whose batch buffers take `row_bytes` per token, with `free` bytes of VRAM left.
+/// Prefill batch, at most `most`, of a model whose batch buffers take `row_bytes` per token, with `free` bytes of VRAM left.
 /// `ring_chunk`: sliding-window layers keep a ring of pages, which has room for the window and this many tokens; a larger
 /// batch would overwrite keys that its first rows still attend to.
-pub(super) fn moe_prefill_batch(free: u64, row_bytes: u64, ring_chunk: Option<usize>) -> usize {
-    let mut pb = ring_chunk.map_or(PREFILL_BATCH_MOE, |c| c.min(PREFILL_BATCH_MOE));
+pub(super) fn fit_prefill_batch(most: usize, free: u64, row_bytes: u64, ring_chunk: Option<usize>) -> usize {
+    let mut pb = ring_chunk.map_or(most, |c| c.min(most));
     while pb > PREFILL_BATCH_TIGHT && pb as u64 * row_bytes + PREFILL_BATCH_MARGIN > free {
         pb /= 2;
     }
@@ -1068,7 +1068,7 @@ impl VkExec {
         };
         // Everything large is allocated by now, so the free VRAM is what the batch buffers below can use.
         let pb = match crate::gpu_mem::free_vram(&ctx) {
-            Some(free) if cfg.moe.is_some() => {
+            Some(free) if cfg.moe.is_some() || cfg.both_ways != BothWays::No => {
                 let row_floats = (7 + cfg.n_deepstack.max(1)) * cfg.n_embd
                     + 5 * qd
                     + 2 * cfg.kv_dim()
@@ -1079,9 +1079,16 @@ impl VkExec {
                     + 2 * max_conv_ch
                     + 3 * max_v_dim
                     + 2 * max_v_heads;
-                let pb = moe_prefill_batch(free, row_floats as u64 * 4, swa_plan.as_ref().map(|p| p.chunk));
+                let most = if cfg.both_ways == BothWays::No {
+                    PREFILL_BATCH_MOE
+                } else {
+                    PREFILL_BATCH_BOTH_WAYS
+                        .min((n_pages * crate::seq_store::PAGE_TOKENS).next_power_of_two())
+                        .max(PREFILL_BATCH_TIGHT)
+                };
+                let pb = fit_prefill_batch(most, free, row_floats as u64 * 4, swa_plan.as_ref().map(|p| p.chunk));
                 // An integrated GPU copies no experts, and is slow enough for one layer over 2048 rows to take seconds.
-                if crate::gpu_mem::is_uma(&ctx) {
+                if crate::gpu_mem::is_uma(&ctx) && cfg.moe.is_some() {
                     pb.min(PREFILL_BATCH)
                 } else {
                     pb

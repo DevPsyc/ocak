@@ -465,6 +465,15 @@ pub trait Executor: Send {
         }
         Ok(())
     }
+    /// Reads a whole prompt with the attention of `ModelConfig::both_ways`, in one batch of at most `both_ways_max`.
+    fn forward_both_ways(&mut self, _tokens: &[u32], _page_table: &[u32], _out: Out) -> Result<(), EngineError> {
+        Err(EngineError::Unsupported(
+            "this backend cannot read a prompt both ways; use Vulkan or the CPU".into(),
+        ))
+    }
+    fn both_ways_max(&self) -> usize {
+        usize::MAX
+    }
     fn logits(&self) -> &[f32];
     /// Final-norm hidden state of the last forward (when requested).
     fn hidden(&self) -> &[f32];

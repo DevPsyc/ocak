@@ -2591,3 +2591,36 @@ fn spark_cpu_and_vk_match() {
     verify_vk_and_hip("spark", &g, &cfg, &a, 0);
     let _ = std::fs::remove_file(&path);
 }
+
+/// A decision model's prompt: the last token's logits when every token sees the whole prompt.
+#[test]
+fn both_ways_cpu_and_vk_match() {
+    let path = std::env::temp_dir().join(format!("ocak-both-ways-synth-{}.gguf", std::process::id()));
+    build_glm4(&path);
+    let g = Arc::new(GgufFile::open(&path).unwrap());
+    let mut cfg = ModelConfig::from_gguf(&g).unwrap();
+    let causal = cpu_logits_for(&g, &cfg, &tokens());
+    let read = |ex: &mut dyn Executor| {
+        let out = Out {
+            logits: true,
+            hidden: false,
+        };
+        ex.forward_both_ways(&tokens(), &PT, out).unwrap();
+        ex.logits().to_vec()
+    };
+    cfg.both_ways = ocak_engine::config::BothWays::All;
+    let want = read(&mut CpuExec::new(g.clone(), cfg.clone(), 4).unwrap());
+    let change = causal.iter().zip(&want).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+    assert!(change > 1e-3, "the tokens ahead have no effect");
+    #[cfg(feature = "vulkan")]
+    for host_layers in [0, 1] {
+        let _gpu = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut vk) = ocak_engine::vk_exec::VkExec::new(g.clone(), cfg.clone(), 4, host_layers, None) else {
+            break;
+        };
+        assert_logits_match(&format!("both ways VK vs CPU, {host_layers} host layers"), &want, &read(&mut vk));
+        // Nothing of it stays for a causal prompt.
+        assert_logits_match("causal afterwards", &causal, &logits_batched(&mut vk));
+    }
+    let _ = std::fs::remove_file(&path);
+}

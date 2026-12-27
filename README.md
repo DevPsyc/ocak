@@ -37,7 +37,7 @@ https://github.com/user-attachments/assets/a656eda9-a26e-41b3-9249-a7a4ffdd46f0
   sliding-window layers use a small per-sequence ring instead of a full-context pool (Gemma 4 12B
   runs 31k+ tokens on 12 GB; `OCAK_SWA_POOL=0` disables it), and Qwen4-35B-A3B reaches up to
   531k tokens (Q8 KV) on 12 GB with raw indexer keys in GTT.
-- **API server.** OpenAI chat / completions / embeddings / audio, reranking, Anthropic Messages (with prompt-cache usage reporting: `cache_read_input_tokens` / `cache_creation_input_tokens` and OpenAI `prompt_tokens_details.cached_tokens`), streaming, document attachments
+- **API server.** OpenAI chat / completions / embeddings / audio, reranking, typed decisions (`/v1/systemone`), Anthropic Messages (with prompt-cache usage reporting: `cache_read_input_tokens` / `cache_creation_input_tokens` and OpenAI `prompt_tokens_details.cached_tokens`), streaming, document attachments
   (PDF, Office, OpenDocument, EPUB, RTF, HTML, text), tool calling (incl. forced `tool_choice`), JSON mode, reasoning budgets, continuous batching of
   up to 8 requests, Prometheus metrics, a web dashboard and a terminal monitor.
 - **Web UI.** Chat with streaming, image / audio / document attachments and a microphone, a model menu, per-model
@@ -60,6 +60,7 @@ https://github.com/user-attachments/assets/a656eda9-a26e-41b3-9249-a7a4ffdd46f0
 | **Liquid AI** | LFM3 1.7B · LFM2.5 (2.6B, 8B-A1B, 24B-A2B) |
 | **DeepSeek, GLM, Kimi** | DeepSeek V2, V3, R1 · GLM-4 to GLM-4.7, GLM-4.7-Flash · Kimi-K2 |
 | **Embeddings and rerankers** | Qwen3-Embedding, Qwen3-Reranker · BGE, bge-m3, bge-reranker-v2-m3 · MiniLM · Nomic Embed · Granite Embedding |
+| **Decision models** | Liquid d1 2B · T-Decision 2B · pplx-decider · Nemotron 3.5 Decision 8B |
 | **And more** | Kokoro 82M 🔊 · Cohere Transcribe 2.0 🎤 · GigaChat 4 37B · Raon-1 mini · ZAYA1, ZAYA1.5 8B · Flint 1.1 40B · SenseNova Loop 9B · Relic-Y2K 20B · Spark X2.5, X2.6 · MiniCPM5 · Phi-3, 3.5, 4 · OLMo 2 · Bienenelfe · Xing4.0 · Inkling-2-Mini, Neutrino-2 · Nanbeige4.3 · Ornith · RVN · Ternary-Bonsai |
 
 🖼️ image input · 🎤 audio input (Gemma 4: E2B, E4B and 12B) · 🔊 text to speech

@@ -34,11 +34,11 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## llama.cpp (text to speech, text encoders)
+## llama.cpp (text to speech, text encoders, decision models)
 
 The Kokoro text-to-speech model (`crates/ocak-engine/src/audio/kokoro.rs`) and the text functions of `tts` templates
 (`crates/ocak-tok/src/tts.rs`), the text encoders (`crates/ocak-engine/src/text_encoder.rs`) and their tokenizers
-(`crates/ocak-tok/src/encoder_vocab.rs`) follow the implementation in https://github.com/ggml-org/llama.cpp.
+(`crates/ocak-tok/src/encoder_vocab.rs`) and the decision prompts (`crates/ocak-engine/src/decision.rs`) follow the implementation in https://github.com/ggml-org/llama.cpp.
 
 ```text
 MIT License

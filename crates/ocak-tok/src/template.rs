@@ -720,6 +720,12 @@ impl JinjaTemplate {
         })
     }
 
+    /// The template with the members of `values` as its variables, for prompts that are no chat.
+    pub fn render_values(&self, values: &serde_json::Value) -> Result<String, String> {
+        let tpl = self.env.get_template("chat").map_err(|e| e.to_string())?;
+        on_deep_stack(|| tpl.render(values).map_err(|e| format!("{e:#}")))
+    }
+
     /// Whether the model reasons when a request does not say.
     pub fn thinks_by_default(&self) -> bool {
         !self.quiet

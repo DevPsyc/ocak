@@ -909,6 +909,7 @@ fn catalog_entry(id: &str, path: std::path::PathBuf) -> ocak_gguf::catalog::Cata
         sha256: None,
         is_mmproj: false,
         is_reranker: false,
+        is_decision: false,
     }
 }
 
@@ -1289,6 +1290,32 @@ async fn invalid_rerank_requests_are_rejected() {
         ),
     ] {
         let (st, reply) = call(&app, "POST", "/v1/rerank", Some(body.clone())).await;
+        assert_eq!(st, status, "{body}: {reply}");
+        assert!(reply.contains(message), "{body}: {reply}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn decisions_need_a_decision_model() {
+    let dir = std::env::temp_dir().join(format!("ocak-bad-decision-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf(&dir.join("tiny.gguf"));
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    }));
+    for (body, status, message) in [
+        (json!({ "state": "a", "questions": {} }), StatusCode::NOT_FOUND, "no decision model"),
+        (
+            json!({ "model": "tiny", "state": "a" }),
+            StatusCode::NOT_IMPLEMENTED,
+            "not a decision model",
+        ),
+        (json!({ "model": "nope", "state": "a" }), StatusCode::NOT_FOUND, "not found"),
+    ] {
+        let (st, reply) = call(&app, "POST", "/v1/systemone", Some(body.clone())).await;
         assert_eq!(st, status, "{body}: {reply}");
         assert!(reply.contains(message), "{body}: {reply}");
     }

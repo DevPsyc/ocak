@@ -479,6 +479,17 @@ impl Tokenizer {
     pub fn chat_template(&self) -> Option<&str> {
         self.chat_template.as_deref()
     }
+    /// Texts of the control tokens, the longest first.
+    pub fn control_texts(&self) -> Vec<String> {
+        let controls = self
+            .tokens
+            .iter()
+            .zip(&self.token_types)
+            .filter(|(t, ty)| **ty == 3 && t.chars().nth(1).is_some());
+        let mut out: Vec<String> = controls.map(|(t, _)| t.clone()).collect();
+        out.sort_by_key(|t| std::cmp::Reverse(t.len()));
+        out
+    }
     pub fn token_text(&self, id: u32) -> Option<&str> {
         self.tokens.get(id as usize).map(|s| s.as_str())
     }

@@ -1,5 +1,5 @@
 use crate::canvas::{sample_row, self_conditioning, CanvasGuess, CanvasStep, SOFT_MIN};
-use crate::config::{LayerKind, ModelConfig, PrismHadamardConfig};
+use crate::config::{BothWays, LayerKind, ModelConfig, PrismHadamardConfig};
 use crate::exec::{EngineError, Executor, Out};
 use ocak_cpu::{gemm, gemm_is_exact, gemm_multi, gemv, gemv_multi, ops};
 use ocak_gguf::quant::dequantize_row;
@@ -1769,7 +1769,8 @@ impl CpuExec {
                         let attn_ptr = SyncMutF32(attn.as_mut_ptr());
                         ocak_cpu::pool::parallel_for(n, |t| {
                             // The window of every canvas row is that of the first.
-                            let (pos, vis_end) = if canvas { (pos0, pos0 + n) } else { (pos0 + t, 0) };
+                            let causal = !canvas || (c.both_ways == BothWays::FullLayers && *sliding_window > 0);
+                            let (pos, vis_end) = if causal { (pos0 + t, 0) } else { (pos0, pos0 + n) };
                             let at = unsafe { std::slice::from_raw_parts_mut(attn_ptr.ptr().add(t * q_dim), q_dim) };
                             kv.attention(
                                 &q[t * q_dim..(t + 1) * q_dim],
@@ -2275,6 +2276,18 @@ impl Executor for CpuExec {
             last = self.run_layers_batched(chunk, pos0 + ci * chunk_len, page_table, need_last_row)?;
         }
         self.finish(&last, out);
+        Ok(())
+    }
+
+    fn forward_both_ways(&mut self, tokens: &[u32], page_table: &[u32], out: Out) -> Result<(), EngineError> {
+        if !self.batchable() {
+            return Err(EngineError::Unsupported(
+                "the CPU cannot read a prompt both ways with this model".into(),
+            ));
+        }
+        let x = self.embed_rows(tokens)?;
+        let x = self.layers_batched(x, 0, page_table, true, None, false);
+        self.finish(&x[x.len() - self.cfg.n_embd..], out);
         Ok(())
     }
 

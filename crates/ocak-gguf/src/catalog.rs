@@ -20,6 +20,8 @@ pub struct CatalogEntry {
     pub is_mmproj: bool,
     /// Scores documents for a query (`cls.output`), and cannot chat.
     pub is_reranker: bool,
+    /// Answers typed questions with its label tokens (`/v1/systemone`).
+    pub is_decision: bool,
 }
 
 /// Architectures that only turn speech into text. They run from one file and cannot chat.
@@ -89,6 +91,7 @@ pub fn describe(path: &Path) -> Option<CatalogEntry> {
         size_bytes: g.file_len(),
         arch: g.architecture().unwrap_or("?").to_string(),
         quant_summary: quant_summary(&g),
+        is_decision: g.arch_str("decision.type").is_some(),
         is_reranker: !is_mmproj && g.tensor("cls.output.weight").is_some(),
         n_layers: g.arch_u64("block_count").unwrap_or(0),
         n_ctx_train: g.arch_u64("context_length").unwrap_or(0),

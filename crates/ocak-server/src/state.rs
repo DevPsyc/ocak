@@ -251,6 +251,9 @@ impl AppState {
         if e.is_reranker {
             return vec!["rerank"];
         }
+        if e.is_decision {
+            return vec!["decisions"];
+        }
         if e.is_encoder() {
             return vec!["embedding"];
         }
@@ -665,7 +668,9 @@ impl AppState {
                 // A part of a name means a chat model when there is one.
                 catalog
                     .iter()
-                    .filter(|e| !is_speech_arch(&e.arch) && !is_tts_arch(&e.arch) && !is_encoder_arch(&e.arch) && !e.is_reranker)
+                    .filter(|e| {
+                        !is_speech_arch(&e.arch) && !is_tts_arch(&e.arch) && !is_encoder_arch(&e.arch) && !e.is_reranker && !e.is_decision
+                    })
                     .find(hit)
                     .or_else(|| catalog.iter().find(hit))
             })

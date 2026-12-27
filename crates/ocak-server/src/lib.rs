@@ -99,6 +99,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/rerank", post(rerank))
         .route("/v2/rerank", post(rerank))
         .route("/rerank", post(rerank))
+        .route("/v1/systemone", post(systemone))
         .route("/v1/audio/transcriptions", post(audio_transcriptions))
         .route("/v1/audio/speech", post(audio_speech))
         .route("/v1/audio/voices", get(audio_voices))

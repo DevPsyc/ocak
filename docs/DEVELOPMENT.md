@@ -254,6 +254,12 @@ Decided against, or not possible here, with the reason:
   of docs and random text in many scripts, where llama.cpp differs on some accents; unigram the same as llama.cpp. Pairs of texts are
   joined as in training (second token type, end marks), which llama.cpp leaves out for BERT: ms-marco-MiniLM-L6 gives the
   scores on its model card (8.604 and -4.310; card 8.607 and -4.320). Not done: a GPU version, `jina-bert-v2`, ModernBERT.
+- **Decision models**: `decision.rs` (questions, prompts, labels, answers) and `NativeEngine::prompt_logits`. Models with
+  `attention.causal` = false read the prompt in one batch with `Executor::forward_both_ways`; in LFM3 only the layers without a
+  sliding window look ahead. Checked against llama.cpp fd36a77 on 6 requests with 20 questions, up to 3000 tokens each
+  (`set_size` 1): the same prompt lengths and answers, probabilities within 0.013 on d1-2B Q8_0, 0.027 on T-Decision-1-2B Q4_K_M
+  and 0.005 on Nemotron 3.5 Decision 8B Q4_K_M (17 questions) on Vulkan. lev and nimble only on ggml-org's tiny random models; openjev and lfm2-d1
+  untested. Control tokens spelled in a request get a zero-width space, for every type (llama.cpp: d1 only).
 - **Qwen3-Reranker**: `NativeEngine::score_document`, the classifier on the last hidden state of the file's own rerank prompt.
 - **Qwen3-MoE (`qwen3moe`)**: runs on Vulkan (decode, prefill, slots, prompt-lookup drafts) and the CPU executor;
   `--backend hip` loads it on Vulkan because the HIP graph executor has no routed-experts path. On a 12 GB card the

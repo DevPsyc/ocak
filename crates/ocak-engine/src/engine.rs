@@ -1,5 +1,6 @@
-use crate::config::ModelConfig;
+use crate::config::{BothWays, ModelConfig};
 use crate::cpu_exec::CpuExec;
+use crate::decision::Decision;
 use crate::exec::{EngineError, Executor, Out, SlotStep, NO_TOKEN};
 #[cfg(feature = "hip")]
 use crate::hip_exec::HipExec;
@@ -282,6 +283,10 @@ pub struct NativeEngine {
     last_token_embeddings: bool,
     /// A reranker's prompt with `{query}` and `{document}`, and its `[label][n_embd]` classifier.
     rerank: Option<(String, Vec<f32>)>,
+    /// How a decision model is asked, or why this one cannot be.
+    decision: Result<std::sync::Arc<Decision>, String>,
+    /// The next prompt's logits are kept here (`prompt_logits`).
+    kept_logits: Option<Vec<f32>>,
     exec: Box<dyn Executor>,
     mtp: Option<crate::mtp::MtpDrafter>,
     /// The executor's own MTP drafter (Qwen4) is attached and has verify state.
@@ -732,11 +737,18 @@ impl NativeEngine {
             }
             _ => None,
         };
+        let decision = match Decision::from_gguf(&g, &tokenizer) {
+            Ok(Some(d)) => Ok(std::sync::Arc::new(d)),
+            Ok(None) => Err("this is no decision model".to_string()),
+            Err(e) => Err(e.to_string()),
+        };
         Ok(Self {
             cfg,
             tokenizer,
             last_token_embeddings: g.arch_u64("pooling_type") == Some(3),
             rerank,
+            decision,
+            kept_logits: None,
             exec,
             mtp,
             native_mtp,
@@ -1093,6 +1105,76 @@ impl NativeEngine {
             1.0 / logits.iter().map(|l| (l - first).exp()).sum::<f32>()
         };
         Ok((score, tokens.len()))
+    }
+
+    /// Answers the questions of a `/v1/systemone` request, by question, and the number of prompt tokens. `None` when
+    /// `stop` said so.
+    pub fn decide(&mut self, body: &serde_json::Value, stop: &dyn Fn() -> bool) -> Result<Option<(serde_json::Value, usize)>, EngineError> {
+        let d = self.decision.clone().map_err(EngineError::Unsupported)?;
+        let request = d.parse(body)?;
+        let (mut answers, mut n) = (serde_json::Map::new(), 0);
+        for i in 0..request.len() {
+            let mut scores = Vec::new();
+            for p in d.prompts(&self.tokenizer, &request, i)? {
+                if stop() {
+                    return Ok(None);
+                }
+                n += p.tokens.len();
+                scores.push(p.scores(&self.prompt_logits(&p.tokens)?));
+            }
+            answers.extend([d.answer(&request, i, &scores)?]);
+        }
+        Ok(Some((answers.into(), n)))
+    }
+
+    /// The logits after a prompt that is only read. Causal models take the start of the prompt from the prefix cache.
+    fn prompt_logits(&mut self, tokens: &[u32]) -> Result<Vec<f32>, EngineError> {
+        self.check_tokens(tokens)?;
+        let both_ways = self.cfg.both_ways != BothWays::No;
+        let most = if both_ways {
+            self.exec.both_ways_max().min(self.max_ctx)
+        } else {
+            self.max_ctx - 1
+        };
+        if tokens.is_empty() || tokens.len() > most {
+            return Err(EngineError::Context(format!(
+                "the prompt has {} tokens, and this model can read {most} at once here",
+                tokens.len()
+            )));
+        }
+        if both_ways {
+            let logits = self.scratch_eval(|e| {
+                e.exec.reset_recurrent()?;
+                let _ = e.exec.set_rope_delta(0);
+                let pages = e.alloc_pages(tokens.len().div_ceil(PAGE_TOKENS))?;
+                let out = Out {
+                    logits: true,
+                    hidden: false,
+                };
+                let res = e.exec.forward_both_ways(tokens, &pages, out);
+                e.pager.release(&pages);
+                res.map(|()| e.exec.logits().to_vec())
+            })?;
+            return Ok(logits);
+        }
+        let req = GenRequest {
+            prompt: "".into(),
+            parse_special: false,
+            max_tokens: 1,
+            sampler: SamplerParams::greedy(),
+            stop: Vec::new(),
+            json_mode: false,
+            json_schema: None,
+            logprobs: None,
+            thinking: None,
+            images: Vec::new(),
+        };
+        let _ = self.exec.set_rope_delta(0);
+        self.kept_logits = Some(Vec::new());
+        let r = self.generate_impl(&req, Some(tokens), |_, _| true, None);
+        let logits = self.kept_logits.take().unwrap_or_default();
+        r?;
+        Ok(logits)
     }
 
     fn last_hidden(&mut self, tokens: &[u32]) -> Result<Vec<f32>, EngineError> {

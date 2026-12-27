@@ -176,6 +176,7 @@ impl NativeEngine {
                 tokens.push(0);
             }
         }
+        self.check_writes()?;
         self.check_tokens(&tokens)?;
         // As in `generate_impl_inner`: image markers expand to their patch tokens, so trim against what is left after them.
         let image_extra: usize = req.images.iter().map(|i| i.main.len().saturating_sub(1)).sum();

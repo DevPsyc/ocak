@@ -264,6 +264,16 @@ impl NativeEngine {
 
     /// Refuses a prompt with a token the model has no embedding for: a tuned model whose tokenizer gained tokens without
     /// the embedding table being resized. Only prompts that use such a token are affected.
+    /// A model that reads its prompt both ways has not learned to write.
+    pub(super) fn check_writes(&self) -> Result<(), EngineError> {
+        if self.cfg.both_ways == BothWays::No {
+            return Ok(());
+        }
+        Err(EngineError::Unsupported(
+            "this model only makes decisions; use /v1/systemone".into(),
+        ))
+    }
+
     pub(super) fn check_tokens(&self, tokens: &[u32]) -> Result<(), EngineError> {
         match tokens.iter().find(|&&t| t as usize >= self.cfg.n_vocab) {
             Some(&t) => Err(EngineError::Unsupported(format!(
@@ -312,6 +322,7 @@ impl NativeEngine {
                 tokens.push(0);
             }
         }
+        self.check_writes()?;
         self.check_tokens(&tokens)?;
         if self.cfg.canvas.is_some() {
             Self::check_canvas_request(req)?;
@@ -541,6 +552,9 @@ impl NativeEngine {
         };
         #[cfg(not(feature = "vulkan"))]
         let use_dflash = false;
+        if let Some(kept) = &mut self.kept_logits {
+            kept.extend_from_slice(self.exec.logits());
+        }
         let prompt_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
         let prefill_eval_n = prompt_len - cache_n;
         if Self::live_stats_enabled() {

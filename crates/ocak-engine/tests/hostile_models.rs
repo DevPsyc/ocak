@@ -1296,3 +1296,86 @@ fn damaged_text_encoders_do_not_crash() {
         assert_ne!(encode(&b).err().as_deref(), Some("panic"), "file {i}");
     }
 }
+
+fn tiny_decision(kind: &str) -> Model {
+    let template = "{{ state | tojson }} {{ instructions }}{% for o in options %} {{ o.label }} {{ o.key }}{% endfor %} a";
+    let mut m = Model::tiny()
+        .set("llama.decision.type", Kv::Str(kind.into()))
+        .set("llama.decision.temperature.choice", Kv::F32(2.0))
+        .set("tokenizer.chat_template.systemone", Kv::Str(template.into()))
+        .set("tokenizer.ggml.add_space_prefix", Kv::Bool(false));
+    if let Kv::Strs(t) = &mut m.kv.iter_mut().find(|(k, _)| k == "tokenizer.ggml.tokens").unwrap().1 {
+        for i in 0..26u8 {
+            t[34 + i as usize] = ((b'A' + i) as char).to_string();
+        }
+    }
+    m
+}
+
+fn decide(m: &Model, body: &str) -> Result<serde_json::Value, String> {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let id = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let p = std::env::temp_dir().join(format!("ocak-decision-{}-{id}.gguf", std::process::id()));
+    std::fs::write(&p, m.bytes()).unwrap();
+    let opts = EngineOptions {
+        backend: BackendKind::CpuAvx2,
+        max_ctx: 128,
+        kv_pages: 16,
+    };
+    let e = NativeEngine::load(&p, opts);
+    std::fs::remove_file(&p).ok();
+    let r = e
+        .map_err(|e| e.to_string())?
+        .decide(&serde_json::from_str(body).unwrap(), &|| false);
+    Ok(r.map_err(|e| e.to_string())?.unwrap().0)
+}
+
+#[test]
+fn decisions_are_read_from_the_labels() {
+    let ask = |q: &str| format!(r#"{{ "state": "hi", "questions": {{ "q": {q} }} }}"#);
+    let choice = ask(r#"{ "type": "choice", "instructions": "which", "criteria": { "zeta": null, "alpha": "x" } }"#);
+    for kind in ["lev", "pplx-decider", "nimble", "lfm2-d1", "lfm3-d1"] {
+        let a = decide(&tiny_decision(kind), &choice).unwrap_or_else(|e| panic!("{kind}: {e}"));
+        let p = a["q"]["probabilities"].as_object().unwrap();
+        let sum: f64 = p.values().map(|v| v.as_f64().unwrap()).sum();
+        assert!((sum - 1.0).abs() < 1e-9 && p.keys().eq(["zeta", "alpha"]), "{kind}: {a}");
+    }
+    let m = tiny_decision("pplx-decider");
+    let noul = decide(&m, &ask(r#"{ "type": "noul", "instructions": "is it" }"#)).unwrap();
+    assert!((0.0..=1.0).contains(&noul["q"]["noul"].as_f64().unwrap()));
+    let long = "a ".repeat(200);
+    for (body, says) in [
+        (r#"{ "questions": {} }"#.to_string(), "`state`"),
+        (r#"{ "state": "a", "questions": {} }"#.to_string(), "`questions`"),
+        (ask("1"), "questions.q"),
+        (ask(r#"{ "type": "choice", "instructions": "a", "criteria": {} }"#), "`criteria`"),
+        (ask(r#"{ "type": "score", "instructions": "a", "criteria": ["x"] }"#), "`criteria`"),
+        (ask(r#"{ "type": "box", "instructions": "a" }"#), "`type`"),
+        (ask(&format!(r#"{{ "type": "noul", "instructions": "{long}" }}"#)), "tokens"),
+        (
+            r#"{ "state": "a", "images": ["x"], "questions": { "q": 1 } }"#.to_string(),
+            "text only",
+        ),
+    ] {
+        let e = decide(&m, &body).unwrap_err();
+        assert!(e.contains(says), "{body}: {e}");
+    }
+    assert!(decide(&Model::tiny(), &choice).unwrap_err().contains("no decision model"));
+    assert!(decide(&tiny_decision("kev"), &choice).unwrap_err().contains("kev"));
+    // Labels that are no tokens, and a model that cannot end its prompt with a mask.
+    assert!(decide(
+        &tiny_decision("openjev").set("tokenizer.ggml.tokens", Kv::Strs(vec!["x".into(); 64])),
+        &choice
+    )
+    .is_err());
+    assert!(decide(&tiny_decision("nvidia-nemotron-decision"), &choice).is_err());
+}
+
+/// A model that reads its prompt both ways answers, but does not write.
+#[test]
+fn both_ways_models_only_decide() {
+    let m = tiny_decision("pplx-decider").set("llama.attention.causal", Kv::Bool(false));
+    let body = r#"{ "state": "hi", "questions": { "q": { "type": "noul", "instructions": "is it" } } }"#;
+    assert!(decide(&m, body).is_ok());
+    assert!(run(&m.bytes(), "abc", BackendKind::CpuAvx2).unwrap_err().contains("/v1/systemone"));
+}

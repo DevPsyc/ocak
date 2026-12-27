@@ -930,6 +930,11 @@ impl GgufFile {
         self.get_f64(&format!("{a}.{suffix}"))
     }
 
+    pub fn arch_bool(&self, suffix: &str) -> Option<bool> {
+        let a = self.architecture()?;
+        self.get_bool(&format!("{a}.{suffix}"))
+    }
+
     pub fn strings(&self, k: &str) -> Option<&Vec<String>> {
         match self.kv.get(k) {
             Some(Value::Array(ArrayValue::Strings(v))) => Some(v),

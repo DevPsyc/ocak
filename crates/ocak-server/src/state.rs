@@ -632,6 +632,10 @@ impl AppState {
     /// Looks a model up by id or path, then by preset alias, then by its id in any case, then by a part of its id.
     pub fn find_model(&self, id: &str) -> Option<CatalogEntry> {
         let clean = id.trim_end_matches(".gguf");
+        // An empty name would match every model in the substring fallback below.
+        if clean.is_empty() {
+            return None;
+        }
         let catalog = self.catalog();
         catalog
             .iter()

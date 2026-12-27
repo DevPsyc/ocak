@@ -81,7 +81,7 @@ measured faster at wave32 while the matvecs are faster at RADV's default.
 ## KV cache and prefix reuse
 
 The KV cache is divided into 16-token pages. Dense and hybrid models on Vulkan store K/V as
-8-bit blocks (32 values + one scale) by default (on `<= 16 GiB` APUs / UMA, `hq4` by default,
+8-bit blocks (32 values + one scale) by default (on `<= 16 GiB` AMD APUs and discrete GPUs with up to 4 GiB, `hk8v4` by default,
 auto-stepping to `hk4v2` when `< 4 GiB` of host RAM is free), which fits about 1.8× the context
 of FP16; `OCAK_KV_QUANT` also supports `k8v4`, `hk8v4`, `q4`, `hq4`, and `hk4v2` (up to 4×
 smaller than FP16). On UMA (or `OCAK_KV_GROW=1`), `VkExec` uses per-layer KV buffers that start

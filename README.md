@@ -217,9 +217,9 @@ run `cargo build --release`.
 .\ocakd.exe --models-dir C:\models --port 8090
 ```
 
-- The Vulkan backend needs a Vulkan 1.3 GPU with `shaderFloat16`, `shaderInt8` and 8-bit storage
-  support (check with `vulkaninfo`). Older cards such as NVIDIA Maxwell (GTX 750 Ti) lack fp16
-  arithmetic and are rejected; use `--backend cpu` there (slow, but works for small models).
+- The Vulkan backend needs a Vulkan 1.3 GPU with `shaderInt8` and 8-bit storage
+  support (check with `vulkaninfo`). Older cards without fp16 arithmetic (`shaderFloat16`),
+  such as NVIDIA Maxwell (GTX 750 Ti), work too, but not with Qwen4.
 - The HIP backend (ROCm) is Linux-only; on Windows Ocak uses Vulkan, which is slower for large
   Mixture-of-Experts models such as Xing and Inkling.
 - GPU telemetry read from amdgpu sysfs is Linux-only, so power and temperature readings are not

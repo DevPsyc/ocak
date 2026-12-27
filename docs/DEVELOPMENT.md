@@ -3,8 +3,8 @@
 ## Requirements
 
 - **Rust**, stable (the CI pins 1.97.0 for clippy).
-- **Vulkan 1.3** loader and driver with `shaderInt8`, `storageBuffer8BitAccess`, `shaderFloat16`
-  and integer dot products. Developed on Mesa RADV (RDNA 2); other drivers are untested.
+- **Vulkan 1.3** loader and driver with `shaderInt8`, `storageBuffer8BitAccess`
+  and integer dot products. `shaderFloat16` is optional: without it prompts are slower and Qwen4 is not supported. Developed on Mesa RADV (RDNA 2); other drivers are untested.
 - **Shader compiler**: `glslc` (shaderc) or `glslangValidator`; `build.rs` compiles all kernels to
   SPIR-V in parallel.
 - *Optional* — HIP backend: the ROCm runtime and HIPRTC (`libamdhip64.so`, `libhiprtc.so` in the

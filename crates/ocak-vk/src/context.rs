@@ -837,7 +837,7 @@ impl VkContext {
                 crate::pipelines::AttnQreg::pick(radv),
                 sg_policy,
                 use_tn16,
-                vendor_id == 0x1002,
+                vendor_id == 0x1002 && has_fp16,
                 dn16,
                 dn16_pin,
                 attn16,

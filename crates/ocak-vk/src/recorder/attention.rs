@@ -524,15 +524,7 @@ impl<'a> Recorder<'a> {
         // Flash-style kernel: head_dim 128, n_rel <= 16, and 64 / group query tokens per tile
         // small enough that the staged relative-bias rows cover the tile (group >= 2).
         let group = n_head / n_head_kv.max(1);
-        let prefill_pipe = self
-            .ctx
-            .pipelines
-            .inkling_attn_prefill_f2
-            .as_ref()
-            .or(self.ctx.pipelines.inkling_attn_prefill.as_ref());
-        if let Some(p) = prefill_pipe
-            .filter(|_| self.flash_attn && hd == 128 && n_rel <= 16 && n_head.is_multiple_of(n_head_kv) && (2..=64).contains(&group))
-        {
+        if self.flash_attn && hd == 128 && n_rel <= 16 && n_head.is_multiple_of(n_head_kv) && (2..=64).contains(&group) {
             let pc = [
                 qs.0,
                 qs.1,
@@ -558,6 +550,12 @@ impl<'a> Recorder<'a> {
                 log_floor.to_bits(),
                 n_tok,
             ];
+            let p = self
+                .ctx
+                .pipelines
+                .inkling_attn_prefill_f2
+                .as_ref()
+                .unwrap_or(&self.ctx.pipelines.inkling_attn_prefill);
             self.dispatch_raw(
                 p,
                 &[
@@ -1030,10 +1028,10 @@ impl<'a> Recorder<'a> {
             return Some((pipe, *rows));
         }
         let (pipe, rows) = match head_dim {
-            0..=128 => (p.attention_prefill_128_f2.as_ref().or(p.attention_prefill_128.as_ref())?, 64),
+            0..=128 => (p.attention_prefill_128_f2.as_ref().unwrap_or(&p.attention_prefill_128), 64),
             129..=256 => match &p.attention_prefill_256_f2 {
                 Some(f2) => (f2, 64),
-                None => (p.attention_prefill_256.as_ref()?, p.attention_prefill_256_rows),
+                None => (&p.attention_prefill_256, p.attention_prefill_256_rows),
             },
             257..=512 => (p.attention_prefill_512.as_ref()?, 32),
             _ => return None,

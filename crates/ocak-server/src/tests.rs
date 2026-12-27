@@ -1007,6 +1007,65 @@ fn tiny_gguf(path: &std::path::Path) {
 }
 
 #[tokio::test]
+async fn preset_alias_names_a_model() {
+    let dir = std::env::temp_dir().join(format!("ocak-preset-alias-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["alpha-Q4", "beta-Q4", "tiny-chat"] {
+        tiny_gguf(&dir.join(format!("{name}.gguf")));
+    }
+    let presets_path = dir.join("custom.ini");
+    let with = |ini: &str| {
+        std::fs::write(&presets_path, ini).unwrap();
+        AppState::new(ServerConfig {
+            models_dirs: vec![dir.clone()],
+            presets_path: presets_path.clone(),
+            ..Default::default()
+        })
+    };
+    // `tiny` is also a part of `tiny-chat`, and `ALPHA-Q4` differs from a model's id only in case.
+    let state = with("[beta-Q4]\nalias = tiny, MiniCPM5-15B-A2.5B, ALPHA-Q4\n");
+    assert_eq!(state.check_aliases(), Ok(()));
+    let found = |name: &str| state.find_model(name).map(|e| e.id);
+    for (name, id) in [
+        ("MiniCPM5-15B-A2.5B", Some("beta-Q4")),
+        ("minicpm5-15b-a2.5b", None),
+        ("MiniCPM5-15B-A2.5B.gguf", None),
+        ("MiniCPM5", None),
+        ("tiny", Some("beta-Q4")),
+        ("tiny-ch", Some("tiny-chat")),
+        ("ALPHA-Q4", Some("beta-Q4")),
+        ("alpha-Q4", Some("alpha-Q4")),
+        ("Alpha-q4", Some("alpha-Q4")),
+    ] {
+        assert_eq!(found(name).as_deref(), id, "{name}");
+    }
+    // A model that arrives later under the name of an alias takes it over; the server goes on.
+    tiny_gguf(&dir.join("tiny.gguf"));
+    state.rescan();
+    let app = build_router(state);
+    let (st, body) = call(&app, "GET", "/v1/models", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let list: Value = serde_json::from_str(&body).unwrap();
+    let aliases = |id: &str| list["data"].as_array().unwrap().iter().find(|m| m["id"] == id).unwrap()["aliases"].clone();
+    assert_eq!(aliases("beta-Q4"), json!(["ALPHA-Q4", "MiniCPM5-15B-A2.5B"]));
+    assert_eq!(aliases("tiny"), json!([]));
+    // Deleting takes the exact id, never an alias.
+    let (st, _) = call(&app, "DELETE", "/v1/ocak/models/MiniCPM5-15B-A2.5B", None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    // The id of another model, an alias of another model, one alias for all models.
+    for ini in [
+        "[beta-Q4]\nalias = alpha-Q4\n",
+        "[alpha-Q4]\nalias = same\n[beta-Q4]\na = same\n",
+        "[*]\nalias = same\n",
+    ] {
+        let err = with(ini).check_aliases().unwrap_err();
+        assert!(err.contains("alpha-Q4") && err.contains("beta-Q4"), "{ini}: {err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn delete_model_removes_only_the_exact_file() {
     let dir = std::env::temp_dir().join(format!("ocak-delete-model-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

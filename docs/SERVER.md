@@ -207,6 +207,8 @@ pre-fill stops at a token boundary of the model's own call text (for example `<t
 **JSON mode.** `response_format: {"type": "json_object"}` (or `json_schema`) constrains decoding to
 a valid JSON *object*; with `json_schema` the reply is constrained to the schema (see Structured output). ChatML models that can
 switch their reasoning off (Qwen, Ornith, MiniCPM, LFM3) answer directly; with other reasoning models the constraint starts after the reasoning block. Whitespace between JSON tokens and after the document is limited, so it cannot fill the reply up to `max_tokens`.
+gpt-oss reasons first (as set with `reasoning_effort`), and the constraint starts with its final answer. With tools in the
+request, thinking off means a short reasoning on gpt-oss and Muse Glimmer: they cannot call a tool from inside the answer.
 
 **Cancellation.** Closing the connection cancels the generation (also when tools are in use).
 

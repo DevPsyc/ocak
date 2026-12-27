@@ -793,7 +793,8 @@ impl JinjaTemplate {
             tools => tools_val,
         };
         // Muse Glimmer and Harmony (gpt-oss) have no "off": reasoning is a separate message/channel,
-        // skipped by opening the final answer message right away.
+        // skipped by opening the final answer message right away. Not with tools: a call is a message of its own, so the
+        // model could only answer in text; it thinks briefly instead.
         let (reasoning_effort, open_answer) = match (self.muse, self.harmony, reasoning_effort) {
             (true, _, Some("off")) => (Some("low"), Some(" to=user<|message|>")),
             (true, _, None) if !enable_thinking => (Some("low"), Some(" to=user<|message|>")),
@@ -814,6 +815,7 @@ impl JinjaTemplate {
             Some(effort) => minijinja::context! { reasoning_effort => effort, ..base },
             None => base,
         };
+        let open_answer = open_answer.filter(|_| tools.is_empty());
         let mut out = on_deep_stack(|| tpl.render(base).map_err(|e| format!("{e:#}")))?;
         if let Some(suffix) = open_answer {
             if add_generation_prompt {
@@ -1215,6 +1217,20 @@ mod jinja_tests {
         assert_eq!(t.render(&m, true, true).unwrap(), "default|True");
         assert_eq!(t.render_with(&m, true, false, Some("off")).unwrap(), "effort=off|False");
         assert_eq!(t.render_with(&m, true, true, Some("xhigh")).unwrap(), "effort=xhigh|True");
+    }
+
+    #[test]
+    fn answer_is_not_opened_when_the_model_may_call_tools() {
+        let user = ChatMessage::new("user", "hi");
+        let tools = ChatMessage::new("tool_declare", r#"{"type":"function","function":{"name":"f"}}"#);
+        // gpt-oss: with thinking off the reply starts in the final channel, where no call can be written.
+        let src = "{# <|channel|>analysis<|message|> <|channel|>final<|message|> #}{{ reasoning_effort }}<|start|>assistant";
+        let t = JinjaTemplate::new(src, "", "").unwrap();
+        assert_eq!(
+            t.render(std::slice::from_ref(&user), true, false).unwrap(),
+            "low<|start|>assistant<|channel|>final<|message|>"
+        );
+        assert_eq!(t.render(&[tools, user], true, false).unwrap(), "low<|start|>assistant");
     }
 
     #[test]

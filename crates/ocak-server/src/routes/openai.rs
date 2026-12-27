@@ -347,7 +347,10 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     if let Err(e) = crate::tools::check_stop_sequences(&req.stop) {
         return oai_error(StatusCode::BAD_REQUEST, e);
     }
-    let tool_choice = tools::ToolChoice::parse(req.tool_choice.as_ref());
+    let tool_choice = match tools::ToolChoice::parse(req.tool_choice.as_ref()) {
+        Ok(v) => v,
+        Err(e) => return oai_error(StatusCode::BAD_REQUEST, e),
+    };
     let all_tools = tools::extract_openai_tools(&req.tools);
     if let Err(e) = tool_choice.validate(&all_tools) {
         return oai_error(StatusCode::BAD_REQUEST, e);

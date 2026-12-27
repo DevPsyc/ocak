@@ -141,6 +141,9 @@ describes the tools:
   micro-benchmark; `OCAK_BENCH_SHAPE=k,m,batch`, `OCAK_BENCH_TYPES=Q4K,Q6K`).
 - `MESA_SHADER_CACHE_DISABLE=true RADV_DEBUG=shaders,shaderstats` for register use and ISA.
 
+- `scripts/compare_builds.py OLD NEW model.gguf ...`: prompt and decode speed of two builds (or one build with and
+  without a setting, `--new-env NAME=VALUE`) on a short, a code-copying and a long prompt, and whether the text is the same.
+
 Add a line to PERFORMANCE.md for every experiment, including the ones that did not work.
 
 ## Comparing tokenization with llama.cpp

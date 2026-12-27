@@ -512,7 +512,6 @@ mod tests {
     fn low_vram_reserve_and_kv_margin() {
         let half_gb = 512u64 << 20;
         let two_gb = 2u64 << 30;
-        let three_gb = 3u64 << 30;
         let four_gb = 4u64 << 30;
         let twelve_gb = 12u64 << 30;
 
@@ -527,17 +526,18 @@ mod tests {
         assert_eq!(dense_reserve_overhead(Some(0), true), 512u64 << 20);
 
         use crate::engine::kv_budget_margin;
-        // 12 GB discrete card with 3 GiB free keeps 768 MiB.
-        assert_eq!(kv_budget_margin(three_gb, Some(twelve_gb), true, false), 768u64 << 20);
-        // 2 GB discrete card (1.66 GiB free) gets 256 MiB.
-        assert_eq!(kv_budget_margin(1700u64 << 20, Some(two_gb), true, false), 256u64 << 20);
-        // 4 GB discrete card: <=2.5 GiB free -> 256 MiB, >2.5 GiB free -> 384 MiB.
-        assert_eq!(kv_budget_margin(two_gb, Some(four_gb), true, false), 256u64 << 20);
-        assert_eq!(kv_budget_margin(3584u64 << 20, Some(four_gb), true, false), 384u64 << 20);
+        // 12 GB discrete card keeps 768 MiB (256 MiB above dense_reserve_overhead).
+        assert_eq!(kv_budget_margin(Some(twelve_gb), true, false), 768u64 << 20);
+        assert!(kv_budget_margin(Some(twelve_gb), true, false) - dense_reserve_overhead(Some(twelve_gb), true) >= 256u64 << 20);
+        // <=4 GiB discrete cards keep 384 MiB (128 MiB above dense_reserve_overhead).
+        assert_eq!(kv_budget_margin(Some(two_gb), true, false), 384u64 << 20);
+        assert_eq!(kv_budget_margin(Some(four_gb), true, false), 384u64 << 20);
+        assert!(kv_budget_margin(Some(two_gb), true, false) - dense_reserve_overhead(Some(two_gb), true) >= 128u64 << 20);
+        assert!(kv_budget_margin(Some(four_gb), true, false) - dense_reserve_overhead(Some(four_gb), true) >= 128u64 << 20);
         // AMD APU keeps 512 MiB; non-AMD integrated GPU with 512 MiB aperture keeps 768 MiB.
-        assert_eq!(kv_budget_margin(two_gb, Some(half_gb), false, true), 512u64 << 20);
-        assert_eq!(kv_budget_margin(two_gb, Some(half_gb), false, false), 768u64 << 20);
-        assert_eq!(kv_budget_margin(three_gb, None, true, false), 768u64 << 20);
+        assert_eq!(kv_budget_margin(Some(half_gb), false, true), 512u64 << 20);
+        assert_eq!(kv_budget_margin(Some(half_gb), false, false), 768u64 << 20);
+        assert_eq!(kv_budget_margin(None, true, false), 768u64 << 20);
     }
 
     #[test]

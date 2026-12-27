@@ -45,6 +45,7 @@ pub struct VkContext {
     pub(crate) device_name: String,
     pub(crate) subgroup_size: u32,
     pub(crate) vram_bytes: u64,
+    pub(crate) discrete: bool,
     pub(crate) use_tn16: bool,
     /// Prefill matmuls on the matrix units (`coopmat::pick`): `false` unless asked for on RDNA4.
     pub(crate) coopmat: bool,
@@ -633,10 +634,11 @@ impl VkContext {
             let use_mmq_prefill = crate::select::use_mmq_prefill(vendor_id, !chosen.info.discrete, int8_dot);
             let row_tiles = crate::select::row_tiles(vendor_id, int8_dot);
             let qmmt_min = crate::select::qmmt_min_batch(vendor_id, !chosen.info.discrete);
-            // Scale down scratch and staging buffers on low-VRAM (<=4 GiB) GPUs and integrated GPUs.
-            let attn_scratch_bytes = crate::select::attn_scratch_bytes(vram_bytes, light);
-            let q8_scratch_bytes = crate::select::q8_scratch_bytes(vram_bytes);
-            let staging_size = crate::select::staging_size(vram_bytes, chosen.info.discrete, light);
+            // Scale down scratch and staging buffers on low-VRAM (<=4 GiB) discrete GPUs and integrated GPUs.
+            let discrete = chosen.info.discrete;
+            let attn_scratch_bytes = crate::select::attn_scratch_bytes(vram_bytes, discrete, light);
+            let q8_scratch_bytes = crate::select::q8_scratch_bytes(vram_bytes, discrete);
+            let staging_size = crate::select::staging_size(vram_bytes, discrete, light);
             let mem_props = instance.get_physical_device_memory_properties(phys);
 
             let exts = instance.enumerate_device_extension_properties(phys)?;
@@ -978,6 +980,7 @@ impl VkContext {
                 device_name,
                 subgroup_size,
                 vram_bytes,
+                discrete,
                 use_tn16,
                 coopmat,
                 use_mmq_prefill,
@@ -1061,7 +1064,7 @@ impl VkContext {
 
     /// Whether split-K heuristics should target smaller workgroup counts (AMD APUs or discrete GPUs with <=2 GiB VRAM).
     pub fn is_small_gpu(&self) -> bool {
-        crate::select::is_small_gpu(self.is_amd_apu(), self.vram_bytes)
+        crate::select::is_small_gpu(self.is_amd_apu(), self.discrete, self.vram_bytes)
     }
 
     /// Whether the device is an integrated GPU (its device-local heap is system RAM).

@@ -199,7 +199,7 @@ pub fn configure_apu_defaults() {
         let low_vram = resolve_gpu_index(&devs, preferred_gpu().as_deref())
             .ok()
             .and_then(|i| devs.iter().find(|d| d.index == i))
-            .is_some_and(|d| d.vram_bytes > 0 && d.vram_bytes <= (4u64 << 30));
+            .is_some_and(|d| d.discrete && d.vram_bytes > 0 && d.vram_bytes <= (4u64 << 30));
         if low_vram {
             ocak_vk::set_default_kv_mode(ocak_vk::KvMode::HK8V4);
         }

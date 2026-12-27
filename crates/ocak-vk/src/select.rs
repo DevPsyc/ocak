@@ -115,19 +115,20 @@ pub(crate) const LOW_VRAM_ATTN_SCRATCH_BYTES: u64 = 8 << 20;
 pub(crate) const LOW_VRAM_Q8_SCRATCH_BYTES: u64 = 16 << 20;
 pub(crate) const LOW_VRAM_STAGING_SIZE: u64 = 16 << 20;
 
-/// Whether a GPU has a small reported VRAM budget (<=4 GiB).
-pub(crate) fn is_low_vram(vram_bytes: u64) -> bool {
-    vram_bytes > 0 && vram_bytes <= LOW_VRAM_THRESHOLD
+/// Whether a discrete GPU has a small reported VRAM budget (<=4 GiB).
+/// Integrated GPUs (APUs) are excluded because `vram_bytes` may only reflect the fixed BIOS UMA aperture.
+pub(crate) fn is_low_vram(vram_bytes: u64, discrete: bool) -> bool {
+    discrete && vram_bytes > 0 && vram_bytes <= LOW_VRAM_THRESHOLD
 }
 
 /// Whether split-K heuristics should use smaller targets (AMD APUs or <=2 GiB discrete GPUs).
-pub(crate) fn is_small_gpu(amd_apu: bool, vram_bytes: u64) -> bool {
-    amd_apu || (vram_bytes > 0 && vram_bytes <= SMALL_GPU_VRAM_THRESHOLD)
+pub(crate) fn is_small_gpu(amd_apu: bool, discrete: bool, vram_bytes: u64) -> bool {
+    amd_apu || (discrete && vram_bytes > 0 && vram_bytes <= SMALL_GPU_VRAM_THRESHOLD)
 }
 
 /// Split-K attention scratch buffer size in bytes.
-pub(crate) fn attn_scratch_bytes(vram_bytes: u64, light: bool) -> u64 {
-    if light || is_low_vram(vram_bytes) {
+pub(crate) fn attn_scratch_bytes(vram_bytes: u64, discrete: bool, light: bool) -> u64 {
+    if light || is_low_vram(vram_bytes, discrete) {
         LOW_VRAM_ATTN_SCRATCH_BYTES
     } else {
         crate::context::ATTN_SCRATCH_BYTES
@@ -135,8 +136,8 @@ pub(crate) fn attn_scratch_bytes(vram_bytes: u64, light: bool) -> u64 {
 }
 
 /// Int8 activation scratch buffer size in bytes.
-pub(crate) fn q8_scratch_bytes(vram_bytes: u64) -> u64 {
-    if is_low_vram(vram_bytes) {
+pub(crate) fn q8_scratch_bytes(vram_bytes: u64, discrete: bool) -> u64 {
+    if is_low_vram(vram_bytes, discrete) {
         LOW_VRAM_Q8_SCRATCH_BYTES
     } else {
         Q8_SCRATCH_BYTES
@@ -147,7 +148,7 @@ pub(crate) fn q8_scratch_bytes(vram_bytes: u64) -> u64 {
 pub(crate) fn staging_size(vram_bytes: u64, discrete: bool, light: bool) -> u64 {
     if light {
         8 << 20
-    } else if !discrete || is_low_vram(vram_bytes) {
+    } else if !discrete || is_low_vram(vram_bytes, discrete) {
         LOW_VRAM_STAGING_SIZE
     } else {
         crate::context::STAGING_SIZE
@@ -374,17 +375,24 @@ mod tests {
 
     #[test]
     fn low_vram_scratch_and_small_gpu_thresholds() {
+        let half_gb = 512u64 << 20;
         let two_gb = 2u64 << 30;
         let four_gb = 4u64 << 30;
         let twelve_gb = 12u64 << 30;
-        assert_eq!(super::attn_scratch_bytes(two_gb, false), 8 << 20);
-        assert_eq!(super::attn_scratch_bytes(four_gb, false), 8 << 20);
-        assert_eq!(super::attn_scratch_bytes(twelve_gb, false), crate::context::ATTN_SCRATCH_BYTES);
-        assert_eq!(super::attn_scratch_bytes(twelve_gb, true), 8 << 20);
+        assert_eq!(super::attn_scratch_bytes(two_gb, true, false), 8 << 20);
+        assert_eq!(super::attn_scratch_bytes(four_gb, true, false), 8 << 20);
+        assert_eq!(
+            super::attn_scratch_bytes(twelve_gb, true, false),
+            crate::context::ATTN_SCRATCH_BYTES
+        );
+        assert_eq!(super::attn_scratch_bytes(twelve_gb, true, true), 8 << 20);
+        // Integrated GPUs with a small BIOS UMA aperture keep the full scratch buffers.
+        assert_eq!(super::attn_scratch_bytes(half_gb, false, false), crate::context::ATTN_SCRATCH_BYTES);
 
-        assert_eq!(super::q8_scratch_bytes(two_gb), 16 << 20);
-        assert_eq!(super::q8_scratch_bytes(four_gb), 16 << 20);
-        assert_eq!(super::q8_scratch_bytes(twelve_gb), super::Q8_SCRATCH_BYTES);
+        assert_eq!(super::q8_scratch_bytes(two_gb, true), 16 << 20);
+        assert_eq!(super::q8_scratch_bytes(four_gb, true), 16 << 20);
+        assert_eq!(super::q8_scratch_bytes(twelve_gb, true), super::Q8_SCRATCH_BYTES);
+        assert_eq!(super::q8_scratch_bytes(half_gb, false), super::Q8_SCRATCH_BYTES);
 
         assert_eq!(super::staging_size(two_gb, true, false), 16 << 20);
         assert_eq!(super::staging_size(four_gb, true, false), 16 << 20);
@@ -392,10 +400,12 @@ mod tests {
         assert_eq!(super::staging_size(twelve_gb, true, false), crate::context::STAGING_SIZE);
         assert_eq!(super::staging_size(twelve_gb, true, true), 8 << 20);
 
-        assert!(super::is_small_gpu(true, twelve_gb));
-        assert!(super::is_small_gpu(false, two_gb));
-        assert!(!super::is_small_gpu(false, four_gb));
-        assert!(!super::is_small_gpu(false, twelve_gb));
-        assert!(!super::is_small_gpu(false, 0));
+        assert!(super::is_small_gpu(true, false, half_gb));
+        assert!(super::is_small_gpu(true, true, twelve_gb));
+        assert!(super::is_small_gpu(false, true, two_gb));
+        assert!(!super::is_small_gpu(false, false, half_gb));
+        assert!(!super::is_small_gpu(false, true, four_gb));
+        assert!(!super::is_small_gpu(false, true, twelve_gb));
+        assert!(!super::is_small_gpu(false, true, 0));
     }
 }

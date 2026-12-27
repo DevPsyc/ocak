@@ -1473,6 +1473,9 @@ fn vk_qwen4_indexer_matches_cpu() {
 #[test]
 fn vk_qwen4_attn_sparse_all_blocks_equals_dense() {
     let c = ctx();
+    if !c.has_fp16() {
+        return;
+    }
     let mut rng = Lcg(77);
     let (nh, nkv, hd, kpool) = (16usize, 2usize, 256usize, 4usize);
     let (pos0, batch) = (61usize, 6usize);
@@ -2302,6 +2305,9 @@ fn vk_qmm_grouped_matches_qmv() {
 
 fn qmm_grouped_matches_qmv(batch: usize) {
     let c = VkContext::new().expect("vulkan init");
+    if !c.has_fp16() {
+        return;
+    }
     eprintln!("{}, matrix units: {:?}", c.device_name(), c.coopmat);
     let (k, m, n_exp, n_used) = (512usize, 70usize, 6usize, 2usize);
     let mut s = 0x9E37_79B9u64;

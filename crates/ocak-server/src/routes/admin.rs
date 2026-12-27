@@ -45,7 +45,12 @@ pub(crate) async fn ocak_load(State(st): State<Arc<AppState>>, AxPath(id): AxPat
     let Some(entry) = st.find_model(&id) else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "model not found" }))).into_response();
     };
-    let res = if ocak_gguf::catalog::is_speech_arch(&entry.arch) {
+    let res = if entry.is_tts() {
+        let (st, entry) = (Arc::clone(&st), entry.clone());
+        tokio::task::spawn_blocking(move || st.with_tts(&entry, |_| Ok(())))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()))
+    } else if ocak_gguf::catalog::is_speech_arch(&entry.arch) {
         st.ensure_asr(&entry, None).await
     } else if st.engine_kind(&entry) == "native-vulkan" {
         st.ensure_native(&entry).await.map(|_| ())

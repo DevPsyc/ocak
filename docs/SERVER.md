@@ -18,11 +18,13 @@ All options and environment variables are listed in [CONFIGURATION.md](CONFIGURA
 
 | Method | Path | Purpose |
 | :--- | :--- | :--- |
-| `GET` | `/v1/models` | Models found in the models directory; `aliases` are the other names from the [preset file](CONFIGURATION.md#aliases); `ocak.max_ctx` is the context the resident model is actually served with (clamped to free VRAM at load), `null` for the others; `ocak.modalities` lists the inputs it takes (`text`, `image`, `audio`) |
+| `GET` | `/v1/models` | Models found in the models directory; `aliases` are the other names from the [preset file](CONFIGURATION.md#aliases); `ocak.max_ctx` is the context the resident model is actually served with (clamped to free VRAM at load), `null` for the others; `ocak.modalities` lists the inputs it takes (`text`, `image`, `audio`; `speech` for a text-to-speech model) |
 | `POST` | `/v1/chat/completions` | OpenAI chat (streaming, tools, JSON mode, reasoning) |
 | `POST` | `/v1/completions` | OpenAI legacy completions (raw prompt, streaming) |
 | `POST` | `/v1/embeddings` | L2-normalised embeddings: the last token for models made for that (Qwen3-Embedding), else the mean over the text; `dimensions` and `encoding_format` (`float`, `base64`) work as in the OpenAI API |
 | `POST` | `/v1/audio/transcriptions` | Speech to text with Whisper, Parakeet, Cohere Transcribe or Qwen3-ASR (multipart `file` or a raw body of up to 64 MB and 2 hours; WAV, MP3, FLAC, Ogg Vorbis / Opus, M4A / AAC, ALAC, WebM). Fields: `model` (`whisper-1` picks an installed Whisper), `language` (two-letter code, Whisper and Cohere Transcribe; detected when missing) and `response_format`: `json`, `text`, `verbose_json`, `srt` or `vtt`. Gemma 4 takes audio in chat messages instead |
+| `POST` | `/v1/audio/speech` | Text to speech with Kokoro, as in the OpenAI API: `input` (up to 100,000 characters), `voice` (`af_heart` when missing; `heart` and OpenAI's names work too), `speed` (0.25 to 4), `response_format` `wav` (default) or `pcm` (16-bit mono, 24 kHz). There is no MP3, Opus, AAC or FLAC encoder: requests for those get WAV, with `Content-Type: audio/wav`. `pcm` is sent while it is made (first sound after about 0.5 s), WAV with `"stream": true`. `model` can be `tts-1` |
+| `GET` | `/v1/audio/voices` | Voices of the text-to-speech model, the default first |
 | `POST` | `/v1/messages` | Anthropic Messages API (streaming, tools, thinking) |
 | `POST` | `/v1/messages/count_tokens` | Anthropic token counting |
 | `GET` | `/v1/ocak/status` | Loaded model, context size, KV format and pages, GPU / host telemetry |

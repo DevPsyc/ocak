@@ -3,6 +3,7 @@ pub mod grammar;
 pub mod schema;
 pub mod template;
 pub mod tokenizer;
+pub mod tts;
 
 pub use grammar::{JsonGrammar, ThinkingGovernor};
 pub use schema::SchemaGrammar;

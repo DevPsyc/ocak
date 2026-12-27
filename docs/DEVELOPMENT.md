@@ -242,6 +242,12 @@ Decided against, or not possible here, with the reason:
   come from a forced alignment with the CTC head; transcribe.cpp's port was the reference for the prompt and the layers.
   GPU against CPU: `audio::cohere::tests::gpu_matches_cpu` with `OCAK_TEST_COHERE_MODEL`. Not done: the "clean" transcript
   style, word times and the 10 ms boundary head.
+- **Kokoro (`kokoro`)**: `audio/kokoro.rs` (phoneme encoder, prosody, vocoder), `audio/conv.rs` (AVX2 convolutions, also used as
+  matrix products) and `audio/tts.rs` (cutting the text, WAV). English becomes phonemes in the model's own `tts` template with
+  its dictionaries; `ocak_tok::tts` has llama.cpp's three functions for that. Checked against llama.cpp fd36a77: the same phonemes on
+  5302 of 5308 lines of documentation text (the other 6 all have the unknown word "KleidiAI"), the same number of samples,
+  and waveforms that differ less than those of llama.cpp with and without its random noise. Qwen3-ASR writes the same words for both.
+  Not done: text in other languages, MP3, a GPU version.
 - **Qwen3-MoE (`qwen3moe`)**: runs on Vulkan (decode, prefill, slots, prompt-lookup drafts) and the CPU executor;
   `--backend hip` loads it on Vulkan because the HIP graph executor has no routed-experts path. On a 12 GB card the
   experts of the last N layers (N from free VRAM, `OCAK_N_CPU_MOE` overrides) stay in host-visible memory and are

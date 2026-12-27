@@ -1,6 +1,6 @@
 # Supported models
 
-The 44 architectures Ocak runs natively, by the `general.architecture` name in the GGUF file, with the models each was made for and
+The 45 architectures Ocak runs natively, by the `general.architecture` name in the GGUF file, with the models each was made for and
 notes on its features, backends and limits. The short list is in the [README](../README.md#supported-models); speeds are in
 [BENCHMARKS.md](BENCHMARKS.md).
 
@@ -46,5 +46,6 @@ notes on its features, backends and limits. The short list is in the [README](..
 | `whisper` | OpenAI Whisper, all sizes: tiny to large-v3 and large-v3-turbo, also the English-only ones (GGUFs with `stt.whisper.*` metadata, e.g. `handy-computer/whisper-large-v3-turbo-gguf`) | speech to text in about 100 languages with timestamps; one file, no projector; Vulkan and CPU |
 | `parakeet` | NVIDIA Parakeet TDT (GGUFs with `stt.parakeet.*` metadata, e.g. `parakeet-tdt-0.6b-v3`; made for v3) | speech to text in 25 European languages (no Turkish) with timestamps; finds the language itself and does not report it; the fastest speech model here; one file, no projector; Vulkan and CPU. CTC, RNN-T and streaming variants are refused |
 | `cohere_v2` | Cohere Transcribe 2.0 and 2.0 nano (GGUFs with `stt.cohere_v2.*` metadata, e.g. `handy-computer/cohere-transcribe-2.0-nano-gguf`) | speech to text in 14 languages (Arabic, Chinese, Dutch, English, French, German, Greek, Italian, Japanese, Korean, Polish, Portuguese, Spanish, Vietnamese; no Turkish) with timestamps; without `language` it finds the language itself and does not report it; verbatim transcripts only; one file, no projector; Vulkan and CPU |
+| `kokoro` | Kokoro 82M ([`ggml-org/Kokoro-82M-GGUF`](https://huggingface.co/ggml-org/Kokoro-82M-GGUF): `Kokoro-82M-F32.gguf` and its `mmproj` file, in the same folder) | text to speech (`/v1/audio/speech`, `ocak tts`, "Read aloud" in the web UI) with 54 voices, 24 kHz. Reads English text, with American (`a..`) and British (`b..`) voices. Voices of other languages (Spanish, French, Hindi, Italian, Japanese, Portuguese, Chinese; no Turkish) only read phonemes. Always on the CPU, so it takes no VRAM from the chat model: 7x real time on a Ryzen 5 5600, about 0.9 GB of RAM |
 
 Other architectures can be served through a managed `llama-server` bridge.

@@ -631,7 +631,7 @@ fn strip_generation_tags(source: &str) -> String {
 
 /// Runs template code on a thread with a very large stack (reserved, not used, memory). Templates come from the model
 /// file; the parser and nested values recurse without a limit, and a stack overflow would end the whole process.
-fn on_deep_stack<T: Send>(f: impl FnOnce() -> Result<T, String> + Send) -> Result<T, String> {
+pub(crate) fn on_deep_stack<T: Send>(f: impl FnOnce() -> Result<T, String> + Send) -> Result<T, String> {
     std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("template".into())

@@ -25,6 +25,11 @@ pub fn is_speech_arch(arch: &str) -> bool {
     matches!(arch, "whisper" | "parakeet" | "cohere_v2")
 }
 
+/// Architectures that turn text into speech. They cannot chat.
+pub fn is_tts_arch(arch: &str) -> bool {
+    arch == "kokoro"
+}
+
 /// Whether a model is for speech to text: by its architecture, or by the word `asr` in its name (Qwen3-ASR's decoder has
 /// a chat model's architecture).
 pub fn is_speech_model(id: &str, arch: &str) -> bool {
@@ -34,6 +39,10 @@ pub fn is_speech_model(id: &str, arch: &str) -> bool {
 impl CatalogEntry {
     pub fn is_speech(&self) -> bool {
         !self.is_mmproj && is_speech_model(&self.id, &self.arch)
+    }
+
+    pub fn is_tts(&self) -> bool {
+        !self.is_mmproj && is_tts_arch(&self.arch)
     }
 }
 

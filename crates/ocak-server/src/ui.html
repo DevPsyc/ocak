@@ -557,6 +557,7 @@ const ICONS = {
   clip: P('<path d="m21 11-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6L15 6.6"/>', 19),
   mic: P('<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>', 19),
   send: P('<path d="M12 19V5M5 12l7-7 7 7"/>', 18),
+  speaker: P('<path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15 9a4 4 0 0 1 0 6M18 6a8 8 0 0 1 0 12"/>', 15),
   stop: '<svg width="14" height="14" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="3" fill="currentColor"/></svg>',
   copy: P('<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/>', 15),
   check: P('<path d="m5 12 5 5L20 7"/>', 15),
@@ -1775,6 +1776,10 @@ function messageView(m, idx, isLast) {
     const meta = el('div', 'meta');
     const cp = iconButton('copy', 'Copy'); cp.onclick = () => copyText(m.content || '', cp);
     meta.append(cp);
+    if (m.content && !m.error && canSpeak()) {
+      const sp = iconButton(speech && speech.m === m ? 'stop' : 'speaker', speech && speech.m === m ? 'Stop' : 'Read aloud (English)');
+      sp.onclick = () => speak(m, bubble, sp); meta.append(sp);
+    }
     if (isLast) { const rg = iconButton('redo', 'Regenerate'); rg.onclick = () => regenerate(); meta.append(rg); }
     const st = statsText(m);
     if (m.model) meta.append(el('span', 'stat model', m.model));
@@ -2615,6 +2620,55 @@ async function send(text, clips) {
     c.updated = Date.now();
     saveChats(); renderThread();
     if (nearBottom()) scrollBottom();
+  }
+}
+// ---------------- read aloud ----------------
+// The server sends 24 kHz samples while it speaks; each piece is queued right after the one before it.
+let speech = null;
+function canSpeak() { return lastModels.some(m => (m.modalities || []).includes('speech')); }
+function stopSpeech() {
+  if (!speech) return;
+  const s = speech; speech = null;
+  s.abort.abort(); s.ctx.close().catch(() => {});
+  if (s.btn.isConnected) { s.btn.replaceChildren(icon('speaker')); s.btn.title = 'Read aloud (English)'; }
+}
+async function speak(m, bubble, btn) {
+  const again = speech && speech.m === m;
+  stopSpeech();
+  if (again) return;
+  const copy = bubble.cloneNode(true);
+  for (const n of copy.querySelectorAll('pre, table, .katex, button')) n.remove();
+  for (const n of copy.querySelectorAll('p, li, h1, h2, h3, h4, h5, h6')) n.append('\n\n');
+  const input = copy.textContent.trim();
+  if (!input) return;
+  const s = speech = { m, btn, abort: new AbortController(), ctx: new AudioContext({ sampleRate: 24000 }) };
+  btn.replaceChildren(icon('stop')); btn.title = 'Stop';
+  try {
+    const r = await fetch('/v1/audio/speech', {
+      method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }), signal: s.abort.signal,
+      body: JSON.stringify({ input, response_format: 'pcm' }),
+    });
+    if (!r.ok) throw new Error((await r.json()).error.message);
+    const reader = r.body.getReader();
+    let odd = new Uint8Array(0), at = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done || speech !== s) break;
+      const all = new Uint8Array(odd.length + value.length);
+      all.set(odd); all.set(value, odd.length);
+      const n = all.length >> 1;
+      odd = all.slice(2 * n);
+      if (!n) continue;
+      const buf = s.ctx.createBuffer(1, n, 24000), out = buf.getChannelData(0), view = new DataView(all.buffer);
+      for (let i = 0; i < n; i++) out[i] = view.getInt16(2 * i, true) / 32768;
+      const src = s.ctx.createBufferSource();
+      src.buffer = buf; src.connect(s.ctx.destination);
+      at = Math.max(at, s.ctx.currentTime + 0.05);
+      src.start(at); at += buf.duration;
+    }
+    setTimeout(() => { if (speech === s) stopSpeech(); }, Math.max(0, at - s.ctx.currentTime) * 1000 + 200);
+  } catch (e) {
+    if (speech === s) { stopSpeech(); $('status').textContent = 'Could not read aloud: ' + e.message; }
   }
 }
 function regenerate() {

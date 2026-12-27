@@ -2,7 +2,7 @@
 use crate::*;
 use ocak_engine::{EngineOptions, NativeEngine};
 use ocak_federation::{hip_probe, HipProbe, LlamaBridgeHandle, ManagedLlamaBridge, MergenBridge, StrataBridge};
-use ocak_gguf::catalog::{is_speech_arch, scan, CatalogEntry};
+use ocak_gguf::catalog::{is_speech_arch, is_tts_arch, scan, CatalogEntry};
 use ocak_gguf::preset::Presets;
 use ocak_sysfs::{
     cpu_info, discover_amd_gpu, host_memory, Admission, CpuInfo, GpuDevice, GpuTelemetry, HostMemory, ModelResidencyState,
@@ -36,6 +36,8 @@ pub struct AppState {
     pub(crate) load_lock: Mutex<()>,
     pub(crate) native: Mutex<Option<ActiveNative>>,
     pub(crate) asr: Mutex<Option<(String, ocak_engine::audio::asr::AsrEngine)>>,
+    /// Text to speech. Runs on the CPU, so it takes nothing from the VRAM budget.
+    pub(crate) tts: Mutex<Option<(String, ocak_engine::audio::tts::TtsEngine)>>,
     /// Loaded Qwen3-VL vision encoder, keyed by the decoder model it belongs to.
     pub(crate) vision: Mutex<Option<(String, Arc<ocak_engine::vision::VisionEncoder>)>>,
     /// Hugging Face downloads started from the web UI.
@@ -149,7 +151,9 @@ pub(crate) fn resolve_draft_choice(
 }
 
 pub(crate) fn engine_kind_for(e: &CatalogEntry) -> &'static str {
-    if ocak_engine::is_native_arch(&e.arch) || is_speech_arch(&e.arch) {
+    if is_tts_arch(&e.arch) {
+        "native-cpu"
+    } else if ocak_engine::is_native_arch(&e.arch) || is_speech_arch(&e.arch) {
         "native-vulkan"
     } else {
         "bridge-llama"
@@ -239,6 +243,9 @@ impl AppState {
         }
         if e.is_speech() {
             return vec!["audio"];
+        }
+        if e.is_tts() {
+            return vec!["speech"];
         }
         let mut out = vec!["text"];
         if let Some(mmproj) = self.vision_mmproj(e) {
@@ -514,6 +521,7 @@ impl AppState {
             load_lock: Mutex::new(()),
             native: Mutex::new(None),
             asr: Mutex::new(None),
+            tts: Mutex::new(None),
             vision: Mutex::new(None),
             audio: Mutex::new(None),
             downloads: Default::default(),
@@ -645,7 +653,7 @@ impl AppState {
                 // A part of a name means a chat model when there is one.
                 catalog
                     .iter()
-                    .filter(|e| !is_speech_arch(&e.arch))
+                    .filter(|e| !is_speech_arch(&e.arch) && !is_tts_arch(&e.arch))
                     .find(hit)
                     .or_else(|| catalog.iter().find(hit))
             })
@@ -688,6 +696,13 @@ impl AppState {
                     let _ = tokio::task::spawn_blocking(move || drop(old)).await;
                     unloaded = true;
                 }
+            }
+        }
+        {
+            let mut tts = self.tts.lock().await;
+            if tts.as_ref().map(|(tid, _)| tid.as_str()) == Some(id) {
+                *tts = None;
+                unloaded = true;
             }
         }
         {
@@ -876,6 +891,28 @@ impl AppState {
         ocak_tok::template::render_resolved_effort(fam, jinja.as_deref(), msgs, true, enable_thinking, effort)
     }
 
+    /// Runs `f` with the text-to-speech model, loaded if it is not. Blocks: call it off the async workers.
+    pub(crate) fn with_tts<T>(
+        &self,
+        entry: &CatalogEntry,
+        f: impl FnOnce(&mut ocak_engine::audio::tts::TtsEngine) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut tts = self.tts.blocking_lock();
+        let state = |id: &str, s| self.governor.blocking_lock().set_state(id, 0, s, Instant::now());
+        if tts.as_ref().map(|(id, _)| id.as_str()) != Some(entry.id.as_str()) {
+            if let Some((old, _)) = tts.take() {
+                state(&old, ModelResidencyState::WarmSleep);
+            }
+            let eng = ocak_engine::audio::tts::TtsEngine::load(&entry.path, None).map_err(|e| e.to_string())?;
+            state(&entry.id, ModelResidencyState::ActiveGpu);
+            *tts = Some((entry.id.clone(), eng));
+        }
+        let (_, eng) = tts.as_mut().ok_or("the speech model is not loaded")?;
+        let out = f(eng);
+        self.governor.blocking_lock().touch(&entry.id, Instant::now());
+        out
+    }
+
     pub async fn ensure_native(&self, entry: &CatalogEntry) -> Result<(ocak_tok::TemplateFamily, bool), String> {
         if is_speech_arch(&entry.arch) {
             return Err(format!(
@@ -1034,6 +1071,12 @@ impl AppState {
     }
 
     pub async fn ensure_bridge(&self, entry: &CatalogEntry) -> Result<String, String> {
+        if is_tts_arch(&entry.arch) {
+            return Err(format!(
+                "`{}` turns text into speech and cannot chat; send text to /v1/audio/speech",
+                entry.id
+            ));
+        }
         {
             let br = self.bridges.lock().await;
             if let Some(h) = br.get(&entry.id) {
@@ -1175,7 +1218,7 @@ pub struct ModelStatus {
     pub engine: String,
     pub residency: ModelResidencyState,
     pub is_mmproj: bool,
-    /// Inputs a chat model accepts (`text`, `image`, `audio`); empty for projector files.
+    /// Inputs a chat model accepts (`text`, `image`, `audio`); `speech` for a text-to-speech model; empty for projector files.
     pub modalities: Vec<&'static str>,
 }
 

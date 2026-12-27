@@ -91,6 +91,9 @@ Speech to text (`ocak asr`, model already loaded, greedy, 2026-12-25; an English
 On the 20 minutes, Parakeet, both Cohere models, Whisper turbo and Qwen3-ASR all got 96% to 97% of the book's words. On the CPU (Ryzen 5 5600) Whisper turbo
 needs about 10 s per 30 s window, and Parakeet 33 s and Cohere Transcribe 2.0 63 s (nano 17 s) for the 5 minutes.
 
+Text to speech (`ocak tts`, Kokoro 82M on the Ryzen 5 5600, 2026-12-27): 129 s of speech in 17.8 s (7.2x real time). llama.cpp's
+`llama-tts` on the same CPU makes 32.4 s of speech in 10.1 s (3.2x), Ocak in 4.5 s (7.3x).
+
 DiffusionGemma 26B-A4B Q4_K_M (experts in VRAM + host) writes 256 tokens at a time, so it has no row above. Six short
 prompts with two seeds each (`ocak run --no-think`, 2026-12-25): 10 tokens per step and 32 tok/s on average, 16 to 58 per
 block; a step takes 290 to 340 ms, 450 ms after an 11,400-token prompt, which was read at 566 tok/s.

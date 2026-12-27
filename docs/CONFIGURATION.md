@@ -33,6 +33,7 @@ Logging uses `RUST_LOG` (e.g. `RUST_LOG=info`).
 | `ocak parity-test` | Compare logits against the CPU path and llama.cpp (needs the parity oracle, see [DEVELOPMENT.md](DEVELOPMENT.md)) |
 | `ocak mtp-test` | Check that a model's MTP draft head agrees with the main model |
 | `ocak asr FILE` | Write down the speech in an audio file with Whisper, Parakeet, Cohere Transcribe or Qwen3-ASR: `--model` (default: Qwen3-ASR in the models directory), `--language tr` (Whisper, Cohere Transcribe), `--timestamps` (all but Qwen3-ASR), `--backend cpu` |
+| `ocak tts TEXT` | Speak a text with Kokoro into a WAV file: `--file` instead of TEXT, `--voice bm_george`, `--voices` (list them), `--speed 1.2`, `-o speech.wav`, `--model` (default: the first Kokoro in the models directory), `--phonemes` (the text already is phonemes) |
 | `ocak top` | Live terminal dashboard of a running `ocakd` (`--addr`, `--api-key`) |
 
 `ocak run` puts the prompt in the model's chat format, as `ocakd` does. The answer goes to stdout; the model's reasoning

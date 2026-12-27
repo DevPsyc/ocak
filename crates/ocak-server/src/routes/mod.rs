@@ -7,6 +7,7 @@ mod audio;
 mod chats;
 mod hf;
 mod openai;
+mod speech;
 
 pub(crate) use admin::*;
 pub(crate) use anthropic::*;
@@ -15,3 +16,4 @@ pub(crate) use audio::*;
 pub(crate) use chats::*;
 pub(crate) use hf::*;
 pub(crate) use openai::*;
+pub(crate) use speech::*;

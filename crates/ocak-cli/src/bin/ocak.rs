@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use ocak_engine::{BackendKind, EngineOptions, GenRequest, NativeEngine, SamplerParams};
 use ocak_federation::{cosine_similarity, eval_with_llama_oracle, hip_probe, StrataBridge};
@@ -166,6 +166,35 @@ enum Cmd {
         model: PathBuf,
         #[arg(long, default_value = "The capital of France is")]
         prompt: String,
+    },
+    /// Speak a text with Kokoro: writes a WAV file
+    Tts {
+        /// The text
+        #[arg(value_name = "TEXT", required_unless_present_any = ["file", "voices"])]
+        text: Option<String>,
+        /// Read the text from this file
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// The Kokoro model (default: the first one in the models folder)
+        #[arg(long)]
+        model: Option<PathBuf>,
+        /// The file with the voices (default: the mmproj file next to the model)
+        #[arg(long)]
+        mmproj: Option<PathBuf>,
+        /// Voice, e.g. `af_heart` (American) or `bm_george` (British); see --voices
+        #[arg(long)]
+        voice: Option<String>,
+        /// Speed of the speech, 0.25 to 4
+        #[arg(long, default_value_t = 1.0)]
+        speed: f32,
+        #[arg(long, short, default_value = "speech.wav")]
+        out: PathBuf,
+        /// The text already is phonemes, in Kokoro's symbols
+        #[arg(long)]
+        phonemes: bool,
+        /// List the voices and stop
+        #[arg(long)]
+        voices: bool,
     },
     /// Write down the speech in an audio file (WAV, MP3, FLAC, Ogg, M4A, WebM) with Whisper, Parakeet, Cohere Transcribe or Qwen3-ASR
     Asr {
@@ -925,6 +954,71 @@ async fn async_main(cli: Cli) -> Result<()> {
                 r.duration as f64 / took.max(1e-3),
                 asr.backend_name(),
                 r.language.map(|l| format!(", language: {l}")).unwrap_or_default(),
+            );
+        }
+        Cmd::Tts {
+            text,
+            file,
+            model,
+            mmproj,
+            voice,
+            speed,
+            out,
+            phonemes,
+            voices,
+        } => {
+            use ocak_engine::audio::tts::{wav, TtsEngine};
+            let model = match model {
+                Some(m) => m,
+                None => ocak_gguf::catalog::scan(&[default_models_dir()])
+                    .into_iter()
+                    .find(|e| e.is_tts())
+                    .map(|e| e.path)
+                    .ok_or_else(|| anyhow::anyhow!("no text-to-speech model in the models folder; `--model` names one"))?,
+            };
+            let t0 = std::time::Instant::now();
+            let mut tts = TtsEngine::load(&model, mmproj.as_deref())?;
+            let load = t0.elapsed().as_secs_f64();
+            if voices {
+                for v in tts.voices() {
+                    println!("{v}");
+                }
+                return Ok(());
+            }
+            anyhow::ensure!((0.25..=4.0).contains(&speed), "--speed goes from 0.25 to 4");
+            let voice = match &voice {
+                Some(v) => tts
+                    .find_voice(v)
+                    .ok_or_else(|| anyhow::anyhow!("no voice `{v}`; `--voices` lists them"))?,
+                None => tts.default_voice(),
+            }
+            .to_string();
+            let text = match file {
+                Some(f) => std::fs::read_to_string(&f).with_context(|| format!("cannot read {}", f.display()))?,
+                None => text.unwrap_or_default(),
+            };
+            let t1 = std::time::Instant::now();
+            let mut samples = Vec::new();
+            let mut first = None;
+            let each = |part: Vec<f32>| {
+                first.get_or_insert(t1.elapsed().as_secs_f64());
+                samples.extend(part);
+                true
+            };
+            if phonemes {
+                tts.speak_phonemes(&text, &voice, speed, each)?;
+            } else {
+                tts.speak(&text, &voice, speed, false, each)?;
+            }
+            let took = t1.elapsed().as_secs_f64();
+            anyhow::ensure!(!samples.is_empty(), "there is nothing to speak in the text");
+            std::fs::write(&out, wav(&samples)).with_context(|| format!("cannot write {}", out.display()))?;
+            let secs = samples.len() as f64 / TtsEngine::SAMPLE_RATE as f64;
+            eprintln!(
+                "{}: {secs:.1} s of speech in {took:.2} s ({:.1}x real time, first sound after {:.2} s, {voice}, loaded in {load:.1} s)",
+                out.display(),
+                secs / took.max(1e-3),
+                first.unwrap_or(took),
             );
         }
         Cmd::CountTest {

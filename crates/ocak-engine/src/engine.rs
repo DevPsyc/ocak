@@ -40,6 +40,8 @@ use generate::{token_logprob, SoloState, LOOKUP_MAX_DRAFTS, LOOKUP_MAX_DRAFTS_AD
 use images::ImageSpan;
 pub use images::{audio_pad_token, image_pad_token};
 use json::JsonGate;
+#[cfg(test)]
+pub(crate) use memory::kv_budget_margin;
 use memory::placement_free_vram;
 #[cfg(test)]
 use memory::{cap_kv_pages_for_vulkan, choose_n_cpu_moe, kv_page_bytes, vram_total_free, VK_MAX_KV_BYTES};
@@ -434,6 +436,7 @@ impl NativeEngine {
             opts.max_ctx,
             opts.kv_pages,
             placement_free_vram(opts.backend),
+            memory::selected_gpu_info(),
             true,
         )?;
         let vram_bytes = g.file_len() + kv_bytes + 32 * 1024 * 1024;

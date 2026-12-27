@@ -121,10 +121,12 @@ fn plan_memory_with(
     // A dense model too big for VRAM keeps its last layers in host memory anyway, and `VkExec` reserves the
     // exact KV before placing layers: let the KV push a few more layers out instead of clamping the context
     // to 2048 (KV capped at a quarter of free VRAM).
+    let mut spills = false;
     if matches!(backend, BackendKind::Vulkan) && generic && cfg.moe.is_none() {
         // Only for weights that spill anyway (with `VkExec`'s reserve): a model that fits keeps its clamp.
         if let Some(free) = free_vram.filter(|&f| weight_bytes + dense_overhead * 2 > f) {
             weight_bytes = weight_bytes.min(free - free / 4);
+            spills = true;
         }
     }
     let q8_kv = matches!(backend, BackendKind::Vulkan) && generic;
@@ -230,7 +232,7 @@ fn plan_memory_with(
         let (global, swa) = kv_page_bytes_split(cfg, kv_q8, kv_pair_words, &plan.layer_swa);
         // Room for the rings once the requested context has its pages, and (dense Vulkan models, see
         // `VkExec`'s placement) without pushing layers to host memory.
-        if let (Some(free), Some(budget)) = (free_vram, vram_kv_budget(free_vram, weight_bytes, vram_info)) {
+        if let (Some(free), Some(budget)) = (free_vram, vram_kv_budget(free_vram, weight_bytes, vram_info, spills)) {
             let pages = (max_ctx.div_ceil(PAGE_TOKENS) as u64 + 16) * global;
             let mut room = budget.saturating_sub(pages);
             if matches!(backend, BackendKind::Vulkan) && cfg.moe.is_none() {
@@ -282,7 +284,7 @@ fn plan_memory_with(
         let budget = if host_budget {
             host_kv_budget()
         } else {
-            vram_kv_budget(free_vram, weight_bytes, vram_info)
+            vram_kv_budget(free_vram, weight_bytes, vram_info, spills)
         };
         if let Some(budget) = budget {
             let budget = budget.saturating_sub(budget_offset);
@@ -664,12 +666,17 @@ fn cap_kv_pages_for_vulkan_fixed(n_pages: usize, max_ctx: usize, page_bytes: u64
 
 /// Headroom left free when sizing the KV cache: 512 MiB on AMD APUs, 384 MiB on <=4 GiB discrete cards
 /// (128 MiB above `dense_reserve_overhead`'s 256 MiB so `VkContext::new()` allocations never push clamped
-/// contexts into host-memory layer spills), and 768 MiB on larger or integrated GPUs.
-pub(crate) fn kv_budget_margin(total_vram: Option<u64>, discrete: bool, apu: bool) -> u64 {
+/// contexts into host-memory layer spills), and 768 MiB on larger or integrated GPUs. A model that `spills` layers to host
+/// memory in any case gets 256 MiB on the small cards: there the context is worth more than a part of a layer.
+pub(crate) fn kv_budget_margin(total_vram: Option<u64>, discrete: bool, apu: bool, spills: bool) -> u64 {
     if apu {
         512 << 20
     } else if discrete && total_vram.is_some_and(|t| t > 0 && t <= (4u64 << 30)) {
-        384 << 20
+        if spills {
+            256 << 20
+        } else {
+            384 << 20
+        }
     } else {
         768 << 20
     }
@@ -695,13 +702,13 @@ pub(crate) fn selected_gpu_info() -> Option<(u64, bool)> {
 }
 
 /// KV budget: the free GPU memory at load (`placement_free_vram`) less the weights and a margin.
-fn vram_kv_budget(free: Option<u64>, weight_bytes: u64, vram_info: Option<(u64, bool)>) -> Option<u64> {
+fn vram_kv_budget(free: Option<u64>, weight_bytes: u64, vram_info: Option<(u64, bool)>, spills: bool) -> Option<u64> {
     let free = free?;
     let apu = ocak_sysfs::amdgpu::discover_amd_gpu().is_some_and(|d| d.telemetry().is_apu());
     let (total_vram, discrete) = match vram_info {
         Some((t, d)) => (Some(t), d),
         None => (None, false),
     };
-    let margin = kv_budget_margin(total_vram, discrete, apu);
+    let margin = kv_budget_margin(total_vram, discrete, apu, spills);
     Some(free.saturating_sub(weight_bytes).saturating_sub(margin))
 }

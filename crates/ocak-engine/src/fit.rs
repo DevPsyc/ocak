@@ -527,17 +527,20 @@ mod tests {
 
         use crate::engine::kv_budget_margin;
         // 12 GB discrete card keeps 768 MiB (256 MiB above dense_reserve_overhead).
-        assert_eq!(kv_budget_margin(Some(twelve_gb), true, false), 768u64 << 20);
-        assert!(kv_budget_margin(Some(twelve_gb), true, false) - dense_reserve_overhead(Some(twelve_gb), true) >= 256u64 << 20);
+        assert_eq!(kv_budget_margin(Some(twelve_gb), true, false, false), 768u64 << 20);
+        assert!(kv_budget_margin(Some(twelve_gb), true, false, false) - dense_reserve_overhead(Some(twelve_gb), true) >= 256u64 << 20);
         // <=4 GiB discrete cards keep 384 MiB (128 MiB above dense_reserve_overhead).
-        assert_eq!(kv_budget_margin(Some(two_gb), true, false), 384u64 << 20);
-        assert_eq!(kv_budget_margin(Some(four_gb), true, false), 384u64 << 20);
-        assert!(kv_budget_margin(Some(two_gb), true, false) - dense_reserve_overhead(Some(two_gb), true) >= 128u64 << 20);
-        assert!(kv_budget_margin(Some(four_gb), true, false) - dense_reserve_overhead(Some(four_gb), true) >= 128u64 << 20);
+        assert_eq!(kv_budget_margin(Some(two_gb), true, false, false), 384u64 << 20);
+        assert_eq!(kv_budget_margin(Some(four_gb), true, false, false), 384u64 << 20);
+        assert!(kv_budget_margin(Some(two_gb), true, false, false) - dense_reserve_overhead(Some(two_gb), true) >= 128u64 << 20);
+        assert!(kv_budget_margin(Some(four_gb), true, false, false) - dense_reserve_overhead(Some(four_gb), true) >= 128u64 << 20);
+        // Layers spill anyway: the context comes first.
+        assert_eq!(kv_budget_margin(Some(two_gb), true, false, true), 256u64 << 20);
+        assert_eq!(kv_budget_margin(Some(twelve_gb), true, false, true), 768u64 << 20);
         // AMD APU keeps 512 MiB; non-AMD integrated GPU with 512 MiB aperture keeps 768 MiB.
-        assert_eq!(kv_budget_margin(Some(half_gb), false, true), 512u64 << 20);
-        assert_eq!(kv_budget_margin(Some(half_gb), false, false), 768u64 << 20);
-        assert_eq!(kv_budget_margin(None, true, false), 768u64 << 20);
+        assert_eq!(kv_budget_margin(Some(half_gb), false, true, false), 512u64 << 20);
+        assert_eq!(kv_budget_margin(Some(half_gb), false, false, false), 768u64 << 20);
+        assert_eq!(kv_budget_margin(None, true, false, false), 768u64 << 20);
     }
 
     #[test]

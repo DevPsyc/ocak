@@ -41,6 +41,7 @@ All options and environment variables are listed in [CONFIGURATION.md](CONFIGURA
 | `POST` | `/v1/ocak/hf/download` | `{"repo", "files": [paths]}`: queue a download into the models folder |
 | `GET` | `/v1/ocak/hf/downloads` | Download jobs with progress; `POST .../downloads/{id}/cancel`, `POST .../downloads/{id}/resume` (a failed, cancelled or interrupted job again, from its partial files), `POST .../downloads/clear`. The list is kept in `.ocak-downloads.json` in the models folder: after a restart, jobs that were going show as `interrupted` and wait for Resume |
 | `PUT` | `/v1/ocak/attachments` | Store the request body; returns `{"id", "size"}` with the SHA-256 of the body as id. `GET` / `DELETE /v1/ocak/attachments/{id}` read and remove it. Used by the web UI to keep chat attachments |
+| `PUT` | `/v1/ocak/chats/{id}` | Store a chat of the web UI (a JSON object of up to 4 MB whose `id` is the id in the URL, otherwise 400). `GET /v1/ocak/chats` lists the stored chats, `DELETE /v1/ocak/chats/{id}` removes one. The newest 200 are kept |
 
 `--compat-port N` serves the same routes on a second port (handy for clients that expect a fixed
 port; Ocak does not implement Ollama's `/api/*` endpoints).

@@ -21,7 +21,7 @@ All options and environment variables are listed in [CONFIGURATION.md](CONFIGURA
 | `GET` | `/v1/models` | Models found in the models directory; `ocak.max_ctx` is the context the resident model is actually served with (clamped to free VRAM at load), `null` for the others; `ocak.modalities` lists the inputs it takes (`text`, `image`, `audio`) |
 | `POST` | `/v1/chat/completions` | OpenAI chat (streaming, tools, JSON mode, reasoning) |
 | `POST` | `/v1/completions` | OpenAI legacy completions (raw prompt, streaming) |
-| `POST` | `/v1/embeddings` | L2-normalised mean-pooled embeddings |
+| `POST` | `/v1/embeddings` | L2-normalised embeddings: the last token for models made for that (Qwen3-Embedding), else the mean over the text; `dimensions` and `encoding_format` (`float`, `base64`) work as in the OpenAI API |
 | `POST` | `/v1/audio/transcriptions` | Speech to text with Whisper, Parakeet, Cohere Transcribe or Qwen3-ASR (multipart `file` or a raw body of up to 64 MB and 2 hours; WAV, MP3, FLAC, Ogg Vorbis / Opus, M4A / AAC, ALAC, WebM). Fields: `model` (`whisper-1` picks an installed Whisper), `language` (two-letter code, Whisper and Cohere Transcribe; detected when missing) and `response_format`: `json`, `text`, `verbose_json`, `srt` or `vtt`. Gemma 4 takes audio in chat messages instead |
 | `POST` | `/v1/messages` | Anthropic Messages API (streaming, tools, thinking) |
 | `POST` | `/v1/messages/count_tokens` | Anthropic token counting |

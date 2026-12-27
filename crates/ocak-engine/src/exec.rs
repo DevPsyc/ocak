@@ -144,6 +144,10 @@ pub trait Executor: Send {
         }
         Ok(())
     }
+    /// Whether `forward_batch_collect_hiddens` returns every row (the default implementation returns none).
+    fn collects_hiddens(&self) -> bool {
+        false
+    }
     /// Like `forward_batch`, optionally returning the final-norm hidden state for every token in the batch
     /// (used to warm up MTP self-speculative drafters with prompt context).
     fn forward_batch_collect_hiddens(

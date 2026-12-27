@@ -967,6 +967,12 @@ pub(crate) async fn completions(State(st): State<Arc<AppState>>, Json(req): Json
 pub(crate) struct EmbReq {
     pub(crate) model: String,
     pub(crate) input: Value,
+    /// Keep only this many leading values (for models trained for that, such as Qwen3-Embedding).
+    #[serde(default)]
+    pub(crate) dimensions: Option<usize>,
+    /// `float` (default) or `base64` (little-endian f32).
+    #[serde(default)]
+    pub(crate) encoding_format: Option<String>,
 }
 
 /// The texts of an embeddings request: `input` is one string or an array of them.
@@ -990,6 +996,12 @@ fn embedding_inputs(input: Value) -> Result<Vec<String>, String> {
     items.into_iter().map(text).collect()
 }
 
+fn embedding_base64(v: &[f32]) -> Value {
+    use base64::Engine as _;
+    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+    json!(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
 pub(crate) async fn embeddings(State(st): State<Arc<AppState>>, Json(req): Json<EmbReq>) -> Response {
     st.requests_total.fetch_add(1, Ordering::Relaxed);
     let Some(entry) = st.find_model(&req.model) else {
@@ -1005,6 +1017,21 @@ pub(crate) async fn embeddings(State(st): State<Arc<AppState>>, Json(req): Json<
         Ok(inputs) => inputs,
         Err(e) => return oai_error(StatusCode::BAD_REQUEST, e),
     };
+    let base64 = match req.encoding_format.as_deref() {
+        None | Some("float") => false,
+        Some("base64") => true,
+        Some(_) => return oai_error(StatusCode::BAD_REQUEST, "encoding_format must be \"float\" or \"base64\""),
+    };
+    let dimensions = req.dimensions;
+    if let Some(d) = dimensions {
+        let width = ocak_gguf::GgufFile::open(&entry.path)
+            .ok()
+            .and_then(|g| g.arch_u64("embedding_length"));
+        if d == 0 || width.is_some_and(|w| d as u64 > w) {
+            let max = width.map_or(String::new(), |w| format!(" and at most {w}"));
+            return oai_error(StatusCode::BAD_REQUEST, format!("dimensions must be at least 1{max}"));
+        }
+    }
     if let Err(e) = st.ensure_native(&entry).await {
         return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
@@ -1021,7 +1048,7 @@ pub(crate) async fn embeddings(State(st): State<Arc<AppState>>, Json(req): Json<
         let mut data = Vec::with_capacity(inputs.len());
         let mut n_tokens = 0usize;
         for (idx, txt) in inputs.iter().enumerate() {
-            let (vec, n) = match active.engine.embed_text(txt) {
+            let (mut vec, n) = match active.engine.embed_text(txt) {
                 Ok(v) => v,
                 Err(e) => {
                     let msg = e.to_string();
@@ -1032,6 +1059,11 @@ pub(crate) async fn embeddings(State(st): State<Arc<AppState>>, Json(req): Json<
                 }
             };
             n_tokens += n;
+            if let Some(d) = dimensions.filter(|&d| d < vec.len()) {
+                vec.truncate(d);
+                ocak_engine::normalize(&mut vec);
+            }
+            let vec = if base64 { embedding_base64(&vec) } else { json!(vec) };
             data.push(json!({ "object": "embedding", "index": idx, "embedding": vec }));
         }
         st_c.governor.blocking_lock().touch(&model_id, Instant::now());

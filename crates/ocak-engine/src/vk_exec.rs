@@ -620,6 +620,10 @@ impl Executor for VkExec {
         Ok(())
     }
 
+    fn collects_hiddens(&self) -> bool {
+        true
+    }
+
     fn forward_batch_collect_hiddens(
         &mut self,
         tokens: &[u32],

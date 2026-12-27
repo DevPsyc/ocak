@@ -974,11 +974,13 @@ pub fn resolve_template(
     // empty `<think></think>` without thinking), it always renders a system turn, and tools use its own XML layout.
     // Relic-Y2K (`xml_enc`): lists its tools as XML instead of JSON, and has no switch for thinking.
     // ZAYA1.5 (`<zyphra_tool_call>`): always a system turn, and tools in an XML layout of its own.
-    const OWN: [&str; 4] = [
+    // Phi-4 (`<|im_sep|>`): a separator token instead of the newline after the role, and nothing between turns.
+    const OWN: [&str; 5] = [
         "Reasoning effort is set to",
         "truncate_history_thinking",
         "macro xml_enc(",
         "<zyphra_tool_call>",
+        "<|im_sep|>",
     ];
     let own_template = chat_template.is_some_and(|t| OWN.iter().any(|m| t.contains(m)));
     if !own_template && !matches!(fam, TemplateFamily::Zephyr | TemplateFamily::Llama2 | TemplateFamily::Raw) {
@@ -1288,6 +1290,16 @@ mod jinja_tests {
         assert!(out.starts_with("<|system|>\n"), "{out}");
         assert!(out.ends_with("<|assistant|>\n"), "{out}");
         assert!(out.contains("<|end|>"), "{out}");
+    }
+
+    #[test]
+    fn phi4_keeps_its_separator_token() {
+        const PHI4: &str = "{% for message in messages %}{% if (message['role'] == 'system') %}{{'<|im_start|>system<|im_sep|>' + message['content'] + '<|im_end|>'}}{% elif (message['role'] == 'user') %}{{'<|im_start|>user<|im_sep|>' + message['content'] + '<|im_end|>'}}{% elif (message['role'] == 'assistant') %}{{'<|im_start|>assistant<|im_sep|>' + message['content'] + '<|im_end|>'}}{% endif %}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant<|im_sep|>' }}{% endif %}";
+        let (fam, t) = resolve_template(Some(PHI4), "<|endoftext|>", "<|im_end|>", false);
+        assert_eq!(fam, TemplateFamily::Jinja);
+        let out = render_resolved(fam, t.as_deref(), &msgs(), true, true);
+        assert!(out.starts_with("<|im_start|>system<|im_sep|>"), "{out}");
+        assert!(out.ends_with("<|im_end|><|im_start|>assistant<|im_sep|>"), "{out}");
     }
 
     #[test]

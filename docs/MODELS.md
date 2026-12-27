@@ -21,10 +21,10 @@ notes on its features, backends and limits. The short list is in the [README](..
 | `sensenova_loop` | SenseTime SenseNova Loop 9B | Qwen3.5 layers of which a range runs several times on two residual streams, MTP draft head, tool calls; Q4_K_M (5.4 GiB): 623 / 81 tok/s with MTP; text only; Vulkan and CPU (HIP falls back to Vulkan) |
 | `aion` | Relic-Y2K 20B Chat (Aion 2.3B untested) | dense; 1024-token sliding-window layers with a RoPE base of their own + global layers (4:1), QK-norm, tool calls listed as XML by the model's own template. Q4_K_M (14.0 GiB) does not fit a 12 GB card: 334 / 11 tok/s with the CPU computing part of every layer. Vulkan and CPU (HIP falls back to Vulkan) |
 | `qwen3moe` | Qwen3-30B-A3B (128 experts, 8 used) | softmax router + routed experts; experts spill to host memory on small GPUs; Vulkan, HIP and CPU |
-| `phi3` | Phi-3 / Phi-3.5 mini | fused QKV and gate/up, LongRoPE |
+| `phi3` | Phi-3 / Phi-3.5 mini, Phi-4 (14B), Phi-4-mini | fused QKV and gate/up, LongRoPE |
 | `olmo2` | OLMo 2 0425 1B (and larger) | no pre-norms, whole-vector QK-norm; Vulkan, HIP and CPU |
 | `gemma2` | Gemma 2 2B / 9B (27B not supported) | attention and final logit soft-caps, local/global alternation; Vulkan, HIP and CPU |
-| `llama`, `qwen2`, `qwen3` | MiniCPM5, Llama, Qwen2, Qwen3 (0.6B-32B dense) | dense GQA, QK-norm |
+| `llama`, `qwen2`, `qwen3` | MiniCPM5, Llama, Qwen2, Qwen3 (0.6B-32B dense) | dense GQA, QK-norm; Qwen3-Embedding works on `/v1/embeddings` |
 | `lfm2`, `lfm3` | LFM2.5-2.6B, LFM3-1.7B | short convolutions + attention. LFM3 1.7B answers about 20% faster on Vulkan (greedy, Q4_K_M; more on code and JSON, nothing on stories) with its drafter next to it: `LFM3-1.7B-DFlash2-Q4_0.gguf` from `LiquidAI/LFM3-1.7B-DFlash2-GGUF` |
 | `lfm2moe` | LFM2.5-8B-A1B (32 experts, 4 used), LFM2.5-24B-A2B (64 experts) | LFM2 with leading dense layers, then a sigmoid router with selection bias; tool calls in the model's own Python-style format; Vulkan, HIP and CPU |
 | `spark2_5` | iFlytek Spark X2.5 / X2.6 (1.7B, 4B) | 512-token sliding-window layers + global layers with RoPE on a quarter of each head, per-head sigmoid output gate, gated GELU, native tool calling; Vulkan and CPU (HIP falls back to Vulkan) |

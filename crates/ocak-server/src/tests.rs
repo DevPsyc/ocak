@@ -1186,6 +1186,17 @@ async fn invalid_embeddings_input_is_rejected() {
         assert_eq!(v["error"]["type"], "invalid_request_error");
         assert!(v["error"]["message"].as_str().unwrap().contains(message), "{input}: {body}");
     }
+    let options = [
+        (json!({ "encoding_format": "int8" }), "encoding_format"),
+        (json!({ "dimensions": 0 }), "dimensions"),
+    ];
+    for (mut body, message) in options {
+        body["model"] = json!("tiny");
+        body["input"] = json!("hi");
+        let (st, reply) = call(&app, "POST", "/v1/embeddings", Some(body.clone())).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}: {reply}");
+        assert!(reply.contains(message), "{body}: {reply}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -278,6 +278,8 @@ fn ensure_page(pager: &mut RadixPager, pages: &mut Vec<u32>, pos: usize) -> Resu
 pub struct NativeEngine {
     pub cfg: ModelConfig,
     pub tokenizer: Tokenizer,
+    /// The text embedding is the last token's hidden state, not the mean (`pooling_type` 3).
+    last_token_embeddings: bool,
     exec: Box<dyn Executor>,
     mtp: Option<crate::mtp::MtpDrafter>,
     /// The executor's own MTP drafter (Qwen4) is attached and has verify state.
@@ -724,6 +726,7 @@ impl NativeEngine {
         Ok(Self {
             cfg,
             tokenizer,
+            last_token_embeddings: g.arch_u64("pooling_type") == Some(3),
             exec,
             mtp,
             native_mtp,
@@ -1042,58 +1045,72 @@ impl NativeEngine {
         })
     }
 
-    /// Mean-pooled, L2-normalized hidden state of `text`, plus the number of tokens it ran.
+    /// L2-normalized embedding of `text`, plus the number of tokens it ran: the last token's hidden state for models
+    /// made for that (`pooling_type` 3, such as Qwen3-Embedding), else the mean over all tokens.
     pub fn embed_text(&mut self, text: &str) -> Result<(Vec<f32>, usize), EngineError> {
         self.scratch_eval(|e| e.embed_text_inner(text))
     }
 
-    fn embed_text_inner(&mut self, text: &str) -> Result<(Vec<f32>, usize), EngineError> {
+    /// The tokens `embed_text` runs. A text over the context is cut, but keeps its EOS token.
+    fn embed_tokens(&self, text: &str) -> Vec<u32> {
+        let eos = self.tokenizer.eos().filter(|_| self.tokenizer.add_eos());
+        // Some model cards say to write the EOS token into the text.
+        let text = match eos.and_then(|t| self.tokenizer.token_text(t)) {
+            Some(t) if !t.is_empty() => text.strip_suffix(t).unwrap_or(text),
+            _ => text,
+        };
         let mut tokens = self.tokenizer.encode(text, true, false);
+        tokens.truncate(self.max_ctx - usize::from(eos.is_some()));
+        tokens.extend(eos);
         if tokens.is_empty() {
-            if let Some(b) = self.tokenizer.bos() {
-                tokens.push(b);
-            } else {
-                tokens.push(0);
-            }
+            tokens.push(self.tokenizer.bos().unwrap_or(0));
         }
+        tokens
+    }
+
+    fn embed_text_inner(&mut self, text: &str) -> Result<(Vec<f32>, usize), EngineError> {
+        const ROWS: usize = 512;
+        let tokens = self.embed_tokens(text);
         self.check_tokens(&tokens)?;
-        if tokens.len() > self.max_ctx {
-            tokens.truncate(self.max_ctx);
-        }
         self.exec.reset_recurrent()?;
         let _ = self.exec.set_rope_delta(0); // a vision slot may have left a non-zero delta
         let pages = self.alloc_pages(tokens.len().div_ceil(PAGE_TOKENS))?;
+        let out = Out {
+            logits: false,
+            hidden: true,
+        };
         let mut sum = vec![0f32; self.cfg.n_embd];
-        let mut res = Ok(());
-        for (pos, &tok) in tokens.iter().enumerate() {
-            if let Err(e) = self.exec.forward(
-                tok,
-                pos,
-                &pages,
-                Out {
-                    logits: false,
-                    hidden: true,
-                },
-            ) {
-                res = Err(e);
-                break;
+        let mut add = |row: &[f32]| sum.iter_mut().zip(row).for_each(|(s, h)| *s += h);
+        let exec = &mut self.exec;
+        let mut run = || -> Result<(), EngineError> {
+            if self.last_token_embeddings {
+                exec.forward_batch(&tokens, 0, &pages, out)?;
+                add(exec.hidden());
+            } else if exec.collects_hiddens() {
+                for (i, chunk) in tokens.chunks(ROWS).enumerate() {
+                    let rows = exec.forward_batch_collect_hiddens(chunk, i * ROWS, &pages, out)?;
+                    rows.iter().for_each(|r| add(r));
+                }
+            } else {
+                for (pos, &tok) in tokens.iter().enumerate() {
+                    exec.forward(tok, pos, &pages, out)?;
+                    add(exec.hidden());
+                }
             }
-            for (s, &h) in sum.iter_mut().zip(self.exec.hidden()) {
-                *s += h;
-            }
-        }
+            Ok(())
+        };
+        let res = run();
         self.pager.release(&pages);
         res?;
-        let n = tokens.len() as f32;
-        for s in &mut sum {
-            *s /= n;
-        }
-        let norm = sum.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-12);
-        for s in &mut sum {
-            *s /= norm;
-        }
+        normalize(&mut sum);
         Ok((sum, tokens.len()))
     }
+}
+
+/// Scales `v` to length 1.
+pub fn normalize(v: &mut [f32]) {
+    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
+    v.iter_mut().for_each(|x| *x /= norm);
 }
 
 #[cfg(test)]

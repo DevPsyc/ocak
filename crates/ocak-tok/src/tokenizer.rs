@@ -41,6 +41,7 @@ pub struct Tokenizer {
     eos: Option<u32>,
     eog: FxHashSet<u32>,
     add_bos: bool,
+    add_eos: bool,
     add_space_prefix: bool,
     llama3_pre: bool,
     /// Case-splitting pre-tokenizer (`pre_tokenize_cased`) of Mistral's tekken and of GPT-4o, when the vocabulary
@@ -339,6 +340,7 @@ impl Tokenizer {
             eos,
             eog,
             add_bos,
+            add_eos: g.get_bool("tokenizer.ggml.add_eos_token").unwrap_or(false),
             add_space_prefix,
             llama3_pre,
             cased,
@@ -377,6 +379,10 @@ impl Tokenizer {
     }
     pub fn add_bos(&self) -> bool {
         self.add_bos
+    }
+    /// Texts for an embedding model end with the EOS token (`tokenizer.ggml.add_eos_token`). `encode` never adds it.
+    pub fn add_eos(&self) -> bool {
+        self.add_eos
     }
     pub fn chat_template(&self) -> Option<&str> {
         self.chat_template.as_deref()

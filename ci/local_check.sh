@@ -37,10 +37,6 @@ tests() {
   fi
 }
 
-# As in ci.yml.
-server_tests=(loopback reasoning:: tools:: vision:: documents:: hf:: starter:: image_parts_and_seed_helpers delete_model_removes
-  document_estimate_counts attachments routes::audio a_split_model prompts_render_with preset_alias)
-
 step "formatting" cargo fmt --all --check
 step "clippy" cargo clippy --workspace --all-targets -- -A clippy::too_many_arguments -A clippy::needless_range_loop \
   -A clippy::type_complexity -D warnings
@@ -52,6 +48,5 @@ target=${CARGO_TARGET_DIR:-target}
 step "workspace without GPU features" env RUSTFLAGS="-D warnings" CARGO_TARGET_DIR="$target/no-gpu" \
   cargo check --workspace --no-default-features
 step "shader limits" cargo test -p ocak-vk --lib -- shader_limits
-step "server tests" tests -p ocak-server --lib -- "${server_tests[@]}"
-step "unit tests" tests --workspace --exclude ocak-vk --exclude ocak-server
+step "unit tests" tests --workspace --exclude ocak-vk
 echo "local_check: all passed"

@@ -61,6 +61,23 @@ top-p = 0.95
 top-k = 20
 ```
 
+### Aliases
+
+`alias` (or `a`) sets model name aliases, comma-separated (to be used by API), as in llama.cpp:
+
+```ini
+[MiniCPM5-15B-A2.5B-Q4_K_M]
+; model name aliases, comma-separated
+alias = minicpm, minicpm-15b
+```
+
+Case matters. Replies still carry the model's own id, and `/v1/models` lists the names in `aliases`. Deleting a model
+takes its id only. The file is read when the server starts.
+
+The server does not start when an alias is already the id or an alias of another model. An alias in `[*]` goes to every
+model without its own, so it only works with one such model. If a model downloaded later has the name of an alias, the
+alias is ignored with a log message.
+
 ### Draft models per model
 
 For dense models that spill to host memory, a small same-family model can speed up decoding

@@ -584,15 +584,48 @@ impl AppState {
         *self.catalog.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(fresh);
         self.vision_mmproj_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.audio_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if let Err(e) = self.check_aliases() {
+            tracing::warn!("{e}: alias ignored");
+        }
         n
     }
 
+    /// The preset aliases of a model; a projector has none.
+    fn preset_aliases(&self, e: &CatalogEntry) -> std::collections::BTreeSet<&str> {
+        if e.is_mmproj {
+            Default::default()
+        } else {
+            self.presets.aliases(&e.id)
+        }
+    }
+
+    /// Fails when an alias is already the id or an alias of another model.
+    pub fn check_aliases(&self) -> Result<(), String> {
+        for e in self.catalog().iter() {
+            for alias in self.preset_aliases(e) {
+                if let Some(other) = self.find_model(alias).filter(|m| m.id != e.id) {
+                    return Err(format!("alias '{alias}' for model '{}' conflicts with model '{}'", e.id, other.id));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The aliases that lead to this model, without those another model has.
+    fn aliases_of(&self, e: &CatalogEntry) -> Vec<String> {
+        let leads_here = |a: &&str| self.find_model(a).is_some_and(|m| m.id == e.id);
+        self.preset_aliases(e).into_iter().filter(leads_here).map(String::from).collect()
+    }
+
+    /// Looks a model up by id or path, then by preset alias, then by its id in any case, then by a part of its id.
     pub fn find_model(&self, id: &str) -> Option<CatalogEntry> {
         let clean = id.trim_end_matches(".gguf");
         let catalog = self.catalog();
         catalog
             .iter()
-            .find(|e| e.id == clean || e.id.eq_ignore_ascii_case(clean) || e.path.as_os_str() == id)
+            .find(|e| e.id == clean || e.path.as_os_str() == id)
+            .or_else(|| catalog.iter().find(|e| self.preset_aliases(e).contains(id)))
+            .or_else(|| catalog.iter().find(|e| e.id.eq_ignore_ascii_case(clean)))
             .or_else(|| {
                 // Substring fallback: lowercase the query once, not per catalog entry.
                 let q = clean.to_lowercase();
@@ -1049,6 +1082,7 @@ impl AppState {
                 .zip(mods)
                 .map(|((e, kind), modalities)| ModelStatus {
                     id: e.id.clone(),
+                    aliases: self.aliases_of(e),
                     arch: e.arch.clone(),
                     quant: e.quant_summary.clone(),
                     size_bytes: e.size_bytes,
@@ -1120,6 +1154,8 @@ impl AppState {
 #[derive(Debug, Clone, Serialize)]
 pub struct ModelStatus {
     pub id: String,
+    /// Other names from the preset file (`alias`) that requests can use.
+    pub aliases: Vec<String>,
     pub arch: String,
     pub quant: String,
     pub size_bytes: u64,

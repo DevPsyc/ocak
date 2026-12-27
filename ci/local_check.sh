@@ -39,7 +39,7 @@ tests() {
 
 # As in ci.yml.
 server_tests=(loopback reasoning:: tools:: vision:: documents:: hf:: starter:: image_parts_and_seed_helpers delete_model_removes
-  document_estimate_counts attachments routes::audio a_split_model prompts_render_with)
+  document_estimate_counts attachments routes::audio a_split_model prompts_render_with preset_alias)
 
 step "formatting" cargo fmt --all --check
 step "clippy" cargo clippy --workspace --all-targets -- -A clippy::too_many_arguments -A clippy::needless_range_loop \

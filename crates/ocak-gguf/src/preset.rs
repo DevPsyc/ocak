@@ -1,5 +1,5 @@
 //! Parser for llama.cpp-style `models-preset.ini` (`[*]` defaults + per-model sections).
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Default)]
 pub struct Presets {
@@ -54,6 +54,17 @@ impl Presets {
             .map(String::as_str)
     }
 
+    /// The names in a model's `alias` (or `a`), comma-separated as in llama.cpp: its own section first, then `[*]`.
+    pub fn aliases(&self, model: &str) -> BTreeSet<&str> {
+        let own = self.models.get(model);
+        let value = [own, Some(&self.defaults)]
+            .into_iter()
+            .flatten()
+            .find_map(|m| m.get("alias").or_else(|| m.get("a")));
+        let names = value.into_iter().flat_map(|v| v.split(','));
+        names.map(str::trim).filter(|a| !a.is_empty()).collect()
+    }
+
     /// Defaults overlaid with the model's own section.
     pub fn resolve(&self, model: &str) -> BTreeMap<String, String> {
         let mut m = self.defaults.clone();
@@ -89,6 +100,15 @@ mod tests {
         assert_eq!(p.get("Xing", "fa"), Some("1"));
         assert_eq!(p.get("other", "c"), Some("65536"));
         assert_eq!(p.get("other", "n-cpu-moe"), None);
+    }
+    #[test]
+    fn aliases_as_in_llama_cpp() {
+        let p = Presets::parse("[*]\nalias = all\n[x]\nalias = mini, MiniCPM5-15B-A2.5B,, mini\na = no\n[y]\na = short\n[z]\nalias =\n");
+        let names = |m: &str| p.aliases(m).into_iter().collect::<Vec<_>>();
+        assert_eq!(names("x"), ["MiniCPM5-15B-A2.5B", "mini"]);
+        assert_eq!(names("y"), ["short"]);
+        assert!(names("z").is_empty(), "an empty alias overrides the one in [*]");
+        assert_eq!(names("absent"), ["all"]);
     }
     #[test]
     fn parses_real_preset() {

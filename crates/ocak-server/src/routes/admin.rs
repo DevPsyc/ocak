@@ -242,6 +242,7 @@ pub(crate) async fn list_models(State(st): State<Arc<AppState>>) -> Json<Value> 
             let served = active.as_ref().filter(|(id, _)| *id == m.id).map(|(_, c)| *c);
             json!({
                 "id": m.id,
+                "aliases": m.aliases,
                 "object": "model",
                 "owned_by": "ocak",
                 "ocak": {

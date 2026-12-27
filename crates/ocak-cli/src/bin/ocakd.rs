@@ -102,6 +102,7 @@ async fn async_main(args: Args) -> anyhow::Result<()> {
         tracing::warn!(host = %args.host, "ocakd bound to non-loopback address without --api-key; /v1/* and /metrics are unauthenticated");
     }
     let state = AppState::new(cfg);
+    state.check_aliases().map_err(anyhow::Error::msg)?;
     state.spawn_watchdog();
     tracing::info!(
         models = state.catalog().len(),

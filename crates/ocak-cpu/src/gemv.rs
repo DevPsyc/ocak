@@ -802,6 +802,12 @@ fn gemm_rows_dot8(ty: GgmlType, w: &[u8], rb: usize, batch: &crate::q8::Q8Batch,
     }
 }
 
+/// Whether `gemm` gives exactly the bits of `gemv` for this format. The batched kernels of these four add up in another
+/// order, and `gemv` quantizes the activations of some of them more finely: fine for a prompt, not for checking drafts.
+pub fn gemm_is_exact(ty: GgmlType) -> bool {
+    !matches!(ty, GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ3XXS | GgmlType::IQ3S)
+}
+
 /// Batched `gemv`: `ys[t*m + r] = dot(W row r, xs[t*k..])` for `n` activation vectors. Each weight row is read from
 /// memory once and reused for all `n` tokens (it stays in L1), so prefill stops re-streaming the weights per token.
 pub fn gemm(ty: GgmlType, w: &[u8], xs: &[f32], ys: &mut [f32], k: usize, m: usize, n: usize) {
@@ -1228,6 +1234,50 @@ mod tests {
                 gemv(ty, &w, &xs[t * k..(t + 1) * k], &mut yr, k, m);
                 for r in 0..m {
                     assert!((y[t * m + r] - yr[r]).abs() < 1e-3 * (1.0 + yr[r].abs()), "{:?} t{t} r{r}", ty);
+                }
+            }
+        }
+    }
+
+    /// Drafts are checked in batches, so every format that `gemm_is_exact` names must match for every batch size.
+    #[test]
+    fn exact_formats_are_bit_identical_in_batches() {
+        let mut rng = Lcg(7);
+        for ty in [
+            GgmlType::F32,
+            GgmlType::F16,
+            GgmlType::BF16,
+            GgmlType::Q8_0,
+            GgmlType::Q4_0,
+            GgmlType::Q4_1,
+            GgmlType::Q5_0,
+            GgmlType::Q5_1,
+            GgmlType::Q4K,
+            GgmlType::Q5K,
+            GgmlType::Q6K,
+            GgmlType::Q2K,
+            GgmlType::Q3K,
+            GgmlType::IQ4NL,
+            GgmlType::IQ4XS,
+            GgmlType::IQ2XXS,
+            GgmlType::IQ1S,
+            GgmlType::IQ1M,
+            GgmlType::MXFP4,
+            GgmlType::NVFP4,
+            GgmlType::PTQ1_0,
+            GgmlType::Q2_0,
+        ] {
+            assert!(gemm_is_exact(ty), "{ty:?}");
+            let (k, m) = (1024usize, 37usize);
+            let w = random_rows(ty, k, m, &mut rng);
+            for n in 2..=9 {
+                let xs: Vec<f32> = (0..k * n).map(|_| rng.f()).collect();
+                let mut y = vec![0f32; m * n];
+                gemm(ty, &w, &xs, &mut y, k, m, n);
+                for t in 0..n {
+                    let mut yr = vec![0f32; m];
+                    gemv(ty, &w, &xs[t * k..(t + 1) * k], &mut yr, k, m);
+                    assert_eq!(&y[t * m..(t + 1) * m], &yr[..], "{ty:?} token {t} of {n}");
                 }
             }
         }

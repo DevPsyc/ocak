@@ -1,7 +1,7 @@
 use crate::canvas::{sample_row, self_conditioning, CanvasGuess, CanvasStep, SOFT_MIN};
 use crate::config::{LayerKind, ModelConfig, PrismHadamardConfig};
 use crate::exec::{EngineError, Executor, Out};
-use ocak_cpu::{gemm, gemm_multi, gemv, gemv_multi, ops};
+use ocak_cpu::{gemm, gemm_is_exact, gemm_multi, gemv, gemv_multi, ops};
 use ocak_gguf::quant::dequantize_row;
 use ocak_gguf::{GgufFile, TensorInfo};
 use std::sync::Arc;
@@ -255,6 +255,8 @@ pub struct CpuExec {
     logits: Vec<f32>,
     hidden: Vec<f32>,
     scratch: CpuScratch,
+    /// Whether a batch gives exactly the results of single steps, which checking drafts needs (`gemm_is_exact`).
+    exact_batches: bool,
     /// Per-token recurrent rollback snapshots for speculative verification (`[snap_slot][rec_layer]`).
     verify_rec_snaps: Vec<Vec<CpuRecSnap>>,
     /// Set by `forward_embd` so the next `forward` starts from a supplied embedding.
@@ -599,6 +601,12 @@ impl CpuExec {
             }
             None => None,
         };
+        // The token embedding is only multiplied when it is the output matrix too.
+        let tied = g.tensor("output.weight").is_none();
+        let exact_batches = g
+            .tensors
+            .iter()
+            .all(|t| gemm_is_exact(t.ty) || (t.name == "token_embd.weight" && !tied));
         Ok(Self {
             canvas,
             ple_tok,
@@ -612,6 +620,7 @@ impl CpuExec {
             logits: vec![0.0; cfg.n_vocab],
             hidden: vec![0.0; cfg.n_embd],
             scratch: CpuScratch::default(),
+            exact_batches,
             verify_rec_snaps: Vec::new(),
             pending_embd: None,
             pending_image: None,
@@ -1429,7 +1438,7 @@ impl CpuExec {
     /// and saving per-token recurrent rollback snapshots for hybrid models. Bit-identical to single-token `forward`.
     fn verify_forward_raw(&mut self, tokens: &[u32], pos0: usize, page_table: &[u32]) -> Result<Option<(Vec<f32>, Vec<f32>)>, EngineError> {
         let n = tokens.len();
-        if !(2..=max_verify()).contains(&n) || !self.batchable() || std::env::var_os("OCAK_CPU_NO_BATCH").is_some() {
+        if !(2..=max_verify()).contains(&n) || !self.batchable() || !self.exact_batches || std::env::var_os("OCAK_CPU_NO_BATCH").is_some() {
             return Ok(None);
         }
         let save_rec = self.cfg.is_hybrid;
@@ -2398,7 +2407,7 @@ impl Executor for CpuExec {
     }
 
     fn max_verify_drafts(&self) -> usize {
-        if !self.batchable() {
+        if !self.batchable() || !self.exact_batches {
             return 0;
         }
         if crate::exec::max_verify_override().is_none()
@@ -2611,5 +2620,77 @@ impl Executor for CpuExec {
     }
     fn hidden(&self) -> &[f32] {
         &self.hidden
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Checking drafts must give exactly the logits of single steps, and rolling back must restore exactly the state after
+    /// the kept tokens: `OCAK_VERIFY_MODEL=file.gguf cargo test --release -p ocak-engine cpu_verify -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs a model"]
+    fn cpu_verify_matches_single_steps_bitwise() {
+        let Ok(p) = std::env::var("OCAK_VERIFY_MODEL") else {
+            return;
+        };
+        let g = Arc::new(GgufFile::open(&p).unwrap());
+        let cfg = ModelConfig::from_gguf(&g).unwrap();
+        let hybrid = cfg.is_hybrid;
+        crate::exec::set_max_verify(if hybrid { 0 } else { 8 });
+        let mut e = CpuExec::new(g, cfg, 32).unwrap();
+        let most = e.max_verify_drafts() + 1;
+        if most == 1 {
+            eprintln!("{p}: no drafts on the CPU");
+            return;
+        }
+        let toks: Vec<u32> = (0..400u32).map(|i| 1000 + (i * 7919) % 20000).collect();
+        let pt: Vec<u32> = (0..32).collect();
+        let out = Out {
+            logits: true,
+            hidden: false,
+        };
+        let (mut done, mut bad) = (0, 0);
+        for (at, n) in [(3usize, 2usize), (12, 8), (60, 4), (120, 3), (200, 8)] {
+            let n = n.min(most);
+            e.forward_batch(&toks[done..at], done, &pt, out).unwrap();
+            e.snapshot_recurrent().unwrap();
+            let single: Vec<Vec<f32>> = (at..=at + n)
+                .map(|i| {
+                    e.forward(toks[i], i, &pt, out).unwrap();
+                    e.logits().to_vec()
+                })
+                .collect();
+            for keep in 1..=n {
+                // Back to the state before the first of the `n` tokens.
+                e.restore_recurrent().unwrap();
+                let (rows, _) = e.forward_verify_logits(&toks[at..at + n], at, &pt).unwrap().unwrap();
+                for (i, (a, b)) in single.iter().zip(&rows).enumerate().filter(|(_, (a, b))| a != b) {
+                    bad += 1;
+                    let d = a.iter().zip(b).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+                    eprintln!("token {} of {n} at {at}: logits differ by up to {d}", i + 1);
+                }
+                if keep < n {
+                    e.restore_recurrent_to(keep - 1).unwrap();
+                }
+                e.forward(toks[at + keep], at + keep, &pt, out).unwrap();
+                if e.logits() != single[keep] {
+                    bad += 1;
+                    eprintln!("after keeping {keep} of {n} at {at}: logits differ");
+                }
+                if hybrid {
+                    // The snapshots now belong to this pass: rebuild the state from the start.
+                    e.reset_recurrent().unwrap();
+                    e.forward_batch(&toks[..at], 0, &pt, out).unwrap();
+                    e.snapshot_recurrent().unwrap();
+                }
+            }
+            e.restore_recurrent().unwrap();
+            e.forward_batch(&toks[at..at + n], at, &pt, out).unwrap();
+            done = at + n;
+        }
+        assert_eq!(bad, 0, "{p}: rows that differ");
+        eprintln!("{p}: bit-identical, up to {} drafts", most - 1);
     }
 }

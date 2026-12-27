@@ -512,6 +512,11 @@ impl ModelConfig {
         }
         let nextn = g.arch_u64("nextn_predict_layers").unwrap_or(0) as usize;
         let n_layer_phys = block_count.saturating_sub(nextn);
+        if n_layer_phys == 0 {
+            return Err(EngineError::Unsupported(format!(
+                "{arch}: no layers to run (block_count {block_count}, nextn_predict_layers {nextn})"
+            )));
+        }
         let num_loops = if spec.looped {
             g.arch_u64("num_loops").unwrap_or(1).max(1) as usize
         } else {

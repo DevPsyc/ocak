@@ -228,6 +228,15 @@ impl CpuKv {
     }
 }
 
+enum CpuRecSnap {
+    ShortConv(Vec<f32>),
+    DeltaNet { conv: Vec<f32>, ssm: Vec<f32> },
+}
+
+fn max_verify() -> usize {
+    crate::exec::max_verify_override().unwrap_or(4)
+}
+
 pub struct CpuExec {
     canvas: Option<CpuCanvas>,
     g: Arc<GgufFile>,
@@ -246,6 +255,8 @@ pub struct CpuExec {
     logits: Vec<f32>,
     hidden: Vec<f32>,
     scratch: CpuScratch,
+    /// Per-token recurrent rollback snapshots for speculative verification (`[snap_slot][rec_layer]`).
+    verify_rec_snaps: Vec<Vec<CpuRecSnap>>,
     /// Set by `forward_embd` so the next `forward` starts from a supplied embedding.
     pending_embd: Option<Vec<f32>>,
     /// Set by `forward_image_embd`: (t, h, w) rope ids and the DeepStack features for the next forward.
@@ -601,6 +612,7 @@ impl CpuExec {
             logits: vec![0.0; cfg.n_vocab],
             hidden: vec![0.0; cfg.n_embd],
             scratch: CpuScratch::default(),
+            verify_rec_snaps: Vec::new(),
             pending_embd: None,
             pending_image: None,
             rope_delta: 0,
@@ -1389,8 +1401,59 @@ impl CpuExec {
         need_last_row: bool,
     ) -> Result<Vec<f32>, EngineError> {
         let x = self.embed_rows(tokens)?;
-        let x = self.layers_batched(x, pos0, page_table, false, Some(need_last_row));
+        let x = self.layers_batched(x, pos0, page_table, false, Some(need_last_row), false);
         Ok(x[x.len() - self.cfg.n_embd..].to_vec())
+    }
+
+    fn ensure_verify_rec_snaps(&mut self, n_slots: usize) {
+        if !self.cfg.is_hybrid || n_slots == 0 {
+            return;
+        }
+        while self.verify_rec_snaps.len() < n_slots {
+            let mut slot = Vec::new();
+            for l in &self.layers {
+                match &l.mixer {
+                    CpuMixer::ShortConv { state, .. } => slot.push(CpuRecSnap::ShortConv(vec![0.0; state.len()])),
+                    CpuMixer::DeltaNet { conv_state, ssm_state, .. } => slot.push(CpuRecSnap::DeltaNet {
+                        conv: vec![0.0; conv_state.len()],
+                        ssm: vec![0.0; ssm_state.len()],
+                    }),
+                    CpuMixer::FullAttn { .. } => {}
+                }
+            }
+            self.verify_rec_snaps.push(slot);
+        }
+    }
+
+    /// Runs `tokens` (2..=max_verify) in one batched pass, returning flattened `(logits[n*V], hidden[n*E])`
+    /// and saving per-token recurrent rollback snapshots for hybrid models. Bit-identical to single-token `forward`.
+    fn verify_forward_raw(&mut self, tokens: &[u32], pos0: usize, page_table: &[u32]) -> Result<Option<(Vec<f32>, Vec<f32>)>, EngineError> {
+        let n = tokens.len();
+        if !(2..=max_verify()).contains(&n) || !self.batchable() || std::env::var_os("OCAK_CPU_NO_BATCH").is_some() {
+            return Ok(None);
+        }
+        let save_rec = self.cfg.is_hybrid;
+        if save_rec {
+            self.ensure_verify_rec_snaps(n - 1);
+        }
+        let x = self.embed_rows(tokens)?;
+        let x = self.layers_batched(x, pos0, page_table, false, None, save_rec);
+        let e = self.cfg.n_embd;
+        let v = self.cfg.n_vocab;
+        let eps = self.cfg.eps;
+        let mut h_all = vec![0f32; n * e];
+        for t in 0..n {
+            ops::rms_norm(&x[t * e..(t + 1) * e], &self.out_norm, &mut h_all[t * e..(t + 1) * e], eps);
+        }
+        let mut l_all = vec![0f32; n * v];
+        self.mm(&self.output, &h_all, &mut l_all, n);
+        if self.cfg.logit_softcap > 0.0 {
+            let cap = self.cfg.logit_softcap;
+            l_all.iter_mut().for_each(|val| *val = (*val / cap).tanh() * cap);
+        }
+        self.hidden.copy_from_slice(&h_all[(n - 1) * e..]);
+        self.logits.copy_from_slice(&l_all[(n - 1) * v..]);
+        Ok(Some((l_all, h_all)))
     }
 
     fn embed_rows(&self, tokens: &[u32]) -> Result<Vec<f32>, EngineError> {
@@ -1432,6 +1495,7 @@ impl CpuExec {
         page_table: &[u32],
         canvas: bool,
         last_layer_need_row: Option<bool>,
+        save_rec_snaps: bool,
     ) -> Vec<f32> {
         let e = self.cfg.n_embd;
         let n = x.len() / e;
@@ -1444,6 +1508,12 @@ impl CpuExec {
         let mut act_ff = vec![0f32; n * ff];
         let mut streams = vec![0f32; if c.mhc.is_some() { n * 2 * e } else { 0 }];
         let mut routes = vec![[0f32; 6]; n];
+        let mut rec_snaps = if save_rec_snaps {
+            std::mem::take(&mut self.verify_rec_snaps)
+        } else {
+            Vec::new()
+        };
+        let mut rec_idx = 0usize;
         for li in 0..c.n_layer {
             let last_skip =
                 li + 1 == c.n_layer && !canvas && c.two_streams(li).is_none() && !c.loop_norm_after(li) && last_layer_need_row.is_some();
@@ -1753,9 +1823,18 @@ impl CpuExec {
                             e,
                             *l_cache,
                         );
+                        if save_rec_snaps && t + 1 < n {
+                            if let CpuRecSnap::ShortConv(dst) = &mut rec_snaps[t][rec_idx] {
+                                dst.copy_from_slice(state);
+                            }
+                        }
                     }
+                    rec_idx += 1;
                     if last_skip {
                         if !keep_last_row {
+                            if save_rec_snaps {
+                                self.verify_rec_snaps = rec_snaps;
+                            }
                             return x;
                         }
                         mvh(
@@ -1801,25 +1880,69 @@ impl CpuExec {
                         &mut [(wqkv, &mut qkv_raw), (wgate, &mut z), (walpha, &mut alpha), (wbeta, &mut beta)],
                     );
                     let mut dn_norm = vec![0f32; n * v_dim];
-                    ops::deltanet_batch(
-                        &qkv_raw,
-                        &z,
-                        &alpha,
-                        &beta,
-                        conv_w,
-                        dt_bias,
-                        ssm_a,
-                        ssm_norm,
-                        conv_state,
-                        ssm_state,
-                        &mut dn_norm,
-                        n,
-                        *n_k_heads,
-                        nv,
-                        *state_dim,
-                        *k_conv,
-                        c.eps,
-                    );
+                    if save_rec_snaps {
+                        let mut qkv_conv = vec![0f32; conv_ch];
+                        let mut dn_out = vec![0f32; v_dim];
+                        for t in 0..n {
+                            ops::ssm_conv_silu(
+                                &qkv_raw[t * conv_ch..(t + 1) * conv_ch],
+                                conv_w,
+                                conv_state,
+                                &mut qkv_conv,
+                                conv_ch,
+                                *k_conv,
+                            );
+                            ops::deltanet_step(
+                                &qkv_conv,
+                                &alpha[t * nv..(t + 1) * nv],
+                                &beta[t * nv..(t + 1) * nv],
+                                dt_bias,
+                                ssm_a,
+                                ssm_state,
+                                &mut dn_out,
+                                *n_k_heads,
+                                nv,
+                                *state_dim,
+                                c.eps,
+                            );
+                            ops::gated_rms_norm_heads(
+                                &dn_out,
+                                ssm_norm,
+                                &z[t * v_dim..(t + 1) * v_dim],
+                                &mut dn_norm[t * v_dim..(t + 1) * v_dim],
+                                nv,
+                                *state_dim,
+                                c.eps,
+                            );
+                            if t + 1 < n {
+                                if let CpuRecSnap::DeltaNet { conv, ssm } = &mut rec_snaps[t][rec_idx] {
+                                    conv.copy_from_slice(conv_state);
+                                    ssm.copy_from_slice(ssm_state);
+                                }
+                            }
+                        }
+                    } else {
+                        ops::deltanet_batch(
+                            &qkv_raw,
+                            &z,
+                            &alpha,
+                            &beta,
+                            conv_w,
+                            dt_bias,
+                            ssm_a,
+                            ssm_norm,
+                            conv_state,
+                            ssm_state,
+                            &mut dn_norm,
+                            n,
+                            *n_k_heads,
+                            nv,
+                            *state_dim,
+                            *k_conv,
+                            c.eps,
+                        );
+                    }
+                    rec_idx += 1;
                     if self
                         .cfg
                         .hadamard
@@ -1841,6 +1964,9 @@ impl CpuExec {
                     }
                     if last_skip {
                         if !keep_last_row {
+                            if save_rec_snaps {
+                                self.verify_rec_snaps = rec_snaps;
+                            }
                             return x;
                         }
                         mvh(
@@ -1966,6 +2092,9 @@ impl CpuExec {
                     ops::rms_norm(&tmp, &self.out_norm, xt, c.eps);
                 }
             }
+        }
+        if save_rec_snaps {
+            self.verify_rec_snaps = rec_snaps;
         }
         x
     }
@@ -2140,6 +2269,151 @@ impl Executor for CpuExec {
         Ok(())
     }
 
+    fn forward_verify2(
+        &mut self,
+        tokens: [u32; 2],
+        pos0: usize,
+        page_table: &[u32],
+    ) -> Result<Option<([Vec<f32>; 2], [Vec<f32>; 2])>, EngineError> {
+        let Some((mut ls, mut hs)) = self.forward_verify_logits(&tokens, pos0, page_table)? else {
+            return Ok(None);
+        };
+        let l1 = ls.pop().unwrap();
+        let l0 = ls.pop().unwrap();
+        let h1 = hs.pop().unwrap();
+        let h0 = hs.pop().unwrap();
+        Ok(Some(([l0, l1], [h0, h1])))
+    }
+
+    fn forward_verify2_argmax(
+        &mut self,
+        tokens: [u32; 2],
+        pos0: usize,
+        page_table: &[u32],
+    ) -> Result<Option<([u32; 2], [Vec<f32>; 2])>, EngineError> {
+        let Some((idx, mut hs)) = self.forward_verify_argmax(&tokens, pos0, page_table)? else {
+            return Ok(None);
+        };
+        let h1 = hs.pop().unwrap();
+        let h0 = hs.pop().unwrap();
+        Ok(Some(([idx[0], idx[1]], [h0, h1])))
+    }
+
+    fn forward_verify_logits(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        page_table: &[u32],
+    ) -> Result<Option<(Vec<Vec<f32>>, Vec<Vec<f32>>)>, EngineError> {
+        let Some((l_all, h_all)) = self.verify_forward_raw(tokens, pos0, page_table)? else {
+            return Ok(None);
+        };
+        let ls = l_all.chunks_exact(self.cfg.n_vocab).map(|r| r.to_vec()).collect();
+        let hs = h_all.chunks_exact(self.cfg.n_embd).map(|r| r.to_vec()).collect();
+        Ok(Some((ls, hs)))
+    }
+
+    fn forward_verify_argmax(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        page_table: &[u32],
+    ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>, EngineError> {
+        let Some((l_all, h_all)) = self.verify_forward_raw(tokens, pos0, page_table)? else {
+            return Ok(None);
+        };
+        let idx = l_all
+            .chunks_exact(self.cfg.n_vocab)
+            .map(|row| {
+                let i = crate::sampler::argmax_f32(row);
+                if row[i as usize].is_nan() {
+                    crate::exec::NO_TOKEN
+                } else {
+                    i
+                }
+            })
+            .collect();
+        let hs = h_all.chunks_exact(self.cfg.n_embd).map(|r| r.to_vec()).collect();
+        Ok(Some((idx, hs)))
+    }
+
+    fn snapshot_recurrent(&mut self) -> Result<(), EngineError> {
+        if !self.cfg.is_hybrid {
+            return Ok(());
+        }
+        self.ensure_verify_rec_snaps(1);
+        let mut idx = 0usize;
+        for l in &self.layers {
+            match &l.mixer {
+                CpuMixer::ShortConv { state, .. } => {
+                    if let CpuRecSnap::ShortConv(dst) = &mut self.verify_rec_snaps[0][idx] {
+                        dst.copy_from_slice(state);
+                    }
+                    idx += 1;
+                }
+                CpuMixer::DeltaNet { conv_state, ssm_state, .. } => {
+                    if let CpuRecSnap::DeltaNet { conv, ssm } = &mut self.verify_rec_snaps[0][idx] {
+                        conv.copy_from_slice(conv_state);
+                        ssm.copy_from_slice(ssm_state);
+                    }
+                    idx += 1;
+                }
+                CpuMixer::FullAttn { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_recurrent(&mut self) -> Result<(), EngineError> {
+        self.restore_recurrent_to(0)
+    }
+
+    fn restore_recurrent_to(&mut self, k: usize) -> Result<(), EngineError> {
+        if !self.cfg.is_hybrid {
+            return Ok(());
+        }
+        let Some(snaps) = self.verify_rec_snaps.get(k) else {
+            return Err(EngineError::Unsupported(format!("CPU recurrent snapshot {k} missing")));
+        };
+        let mut idx = 0usize;
+        for l in &mut self.layers {
+            match &mut l.mixer {
+                CpuMixer::ShortConv { state, .. } => {
+                    if let CpuRecSnap::ShortConv(src) = &snaps[idx] {
+                        state.copy_from_slice(src);
+                    }
+                    idx += 1;
+                }
+                CpuMixer::DeltaNet { conv_state, ssm_state, .. } => {
+                    if let CpuRecSnap::DeltaNet { conv, ssm } = &snaps[idx] {
+                        conv_state.copy_from_slice(conv);
+                        ssm_state.copy_from_slice(ssm);
+                    }
+                    idx += 1;
+                }
+                CpuMixer::FullAttn { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn max_verify_drafts(&self) -> usize {
+        if !self.batchable() {
+            return 0;
+        }
+        if crate::exec::max_verify_override().is_none()
+            && self
+                .cfg
+                .layer_kinds
+                .iter()
+                .any(|k| matches!(k, crate::config::LayerKind::ShortConv { .. }))
+        {
+            1
+        } else {
+            max_verify().saturating_sub(1)
+        }
+    }
+
     fn set_rope_delta(&mut self, delta: i64) -> Result<(), EngineError> {
         self.rope_delta = delta;
         Ok(())
@@ -2257,7 +2531,7 @@ impl Executor for CpuExec {
             ops::add(&mut x, &h);
         }
         x.chunks_exact_mut(e).for_each(|r| embd_rms_norm(r, eps));
-        let x = self.layers_batched(x, step.pos, page_table, true, None);
+        let x = self.layers_batched(x, step.pos, page_table, true, None, false);
 
         let (nv, cap) = (self.cfg.n_vocab, self.cfg.logit_softcap);
         let mut guess = CanvasGuess::default();

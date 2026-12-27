@@ -385,7 +385,7 @@ impl NativeEngine {
                 DraftChoice::Model { tokens: Some(t), .. } => (*t).clamp(1, 12),
                 _ => draft_tokens_per_step(),
             }
-        } else if !cfg.is_hybrid && matches!(opts.backend, BackendKind::Vulkan) && prompt_lookup_on {
+        } else if !cfg.is_hybrid && matches!(opts.backend, BackendKind::Vulkan | BackendKind::CpuAvx2) && prompt_lookup_on {
             LOOKUP_MAX_DRAFTS_ADAPTIVE
         } else {
             LOOKUP_MAX_DRAFTS
@@ -413,7 +413,7 @@ impl NativeEngine {
             }
         } else if self_drafts > 0 {
             self_drafts + 1
-        } else if !cfg.is_hybrid && matches!(opts.backend, BackendKind::Vulkan) && prompt_lookup_on {
+        } else if !cfg.is_hybrid && matches!(opts.backend, BackendKind::Vulkan | BackendKind::CpuAvx2) && prompt_lookup_on {
             LOOKUP_MAX_DRAFTS_ADAPTIVE + 1
         } else {
             0

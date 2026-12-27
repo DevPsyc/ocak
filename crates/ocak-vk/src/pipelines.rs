@@ -63,7 +63,7 @@ impl AttnQreg {
     }
 }
 
-/// `OCAK_VK_ATTN_SG16`: prompt attention for 16-lane subgroups. Intel Xe runs out of registers in it at 32 lanes.
+/// Prompt attention for 16-lane subgroups (`select::attn_sg16`). Intel Xe runs out of registers in it at 32 lanes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AttnSg16 {
     Off,
@@ -71,16 +71,6 @@ pub(crate) enum AttnSg16 {
     On,
     /// The same with packed fp16 multiply-adds for head sizes 256 and 512.
     Packed,
-}
-
-impl AttnSg16 {
-    pub(crate) fn from_env() -> Self {
-        match std::env::var("OCAK_VK_ATTN_SG16").as_deref() {
-            Ok("1") => Self::On,
-            Ok("2") => Self::Packed,
-            _ => Self::Off,
-        }
-    }
 }
 
 pub(crate) struct PipelineBundle {
@@ -153,7 +143,7 @@ pub(crate) struct Pipelines {
     pub(crate) deltanet_step_128: PipelineBundle,
     pub(crate) deltanet_chunk_128: PipelineBundle,
     pub(crate) deltanet_step_tok: PipelineBundle,
-    /// State rows per `deltanet_step_tok` workgroup: 8 (32-lane clusters), 16 with `OCAK_VK_DELTANET_SG16`.
+    /// State rows per `deltanet_step_tok` workgroup: 8 (32-lane clusters), 16 with `select::deltanet_sg16`.
     pub(crate) deltanet_tok_rows: u32,
     pub(crate) gdp_step: PipelineBundle,
     pub(crate) gdp_step_kh: PipelineBundle,
@@ -686,7 +676,7 @@ impl Pipelines {
                 vec![$(bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmq_", $fmt, ".spv")), concat!("qmmq_short_", $fmt), 5, 40)?),*]
             };
         }
-        // DeltaNet kernels with `OCAK_VK_DELTANET_SG16`: pinned to 16-lane subgroups where the driver allows it (Intel
+        // DeltaNet kernels with `select::deltanet_sg16`: pinned to 16-lane subgroups where the driver allows it (Intel
         // Xe runs out of registers in them at SIMD32); all their reductions are 8- or 16-lane clusters then.
         let bp_dn = |spv: &[u8], name: &'static str, nb: u32, pc: u32| {
             let req = if dn16_pin {
@@ -698,7 +688,7 @@ impl Pipelines {
             };
             build_pipeline(device, spv, name, nb, pc, use_push_desc, req, false, cache)
         };
-        // Prompt attention with `OCAK_VK_ATTN_SG16`, likewise: every build it is used for reduces over 4 to 16 lanes.
+        // Prompt attention with `select::attn_sg16`, likewise: every build it is used for reduces over 4 to 16 lanes.
         let bp_attn = |spv: &[u8], name: &'static str, nb: u32, pc: u32| {
             if attn16_pin {
                 build_pipeline(device, spv, name, nb, pc, use_push_desc, 16, false, cache)

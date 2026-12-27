@@ -720,11 +720,11 @@ impl VkContext {
                 }
                 (false, false) => Sg32Policy::None,
             };
-            // `OCAK_VK_DELTANET_SG16=1`: DeltaNet kernels with 16-lane clusters, pinned to 16-lane subgroups where the
-            // driver allows it (an idea for Intel Xe, where SIMD32 runs out of registers in them; untested there).
-            let dn16 = !light && std::env::var("OCAK_VK_DELTANET_SG16").is_ok_and(|v| v == "1");
+            // DeltaNet kernels with 16-lane clusters, pinned to 16-lane subgroups where the driver allows it (Intel Xe runs
+            // out of registers in them at 32 lanes). Reported only when asked for.
+            let dn16 = !light && crate::select::deltanet_sg16(vendor_id, !chosen.info.discrete, sg16_allowed);
             let dn16_pin = dn16 && sg16_allowed;
-            if dn16 {
+            if dn16 && std::env::var_os("OCAK_VK_DELTANET_SG16").is_some() {
                 eprintln!(
                     "ocak: DeltaNet kernels use 16-lane clusters{}",
                     if dn16_pin {
@@ -734,14 +734,14 @@ impl VkContext {
                     }
                 );
             }
-            // `OCAK_VK_ATTN_SG16=1|2`: the same for the prompt attention kernels.
+            // The same for the prompt attention kernels.
             let attn16 = if light {
                 crate::pipelines::AttnSg16::Off
             } else {
-                crate::pipelines::AttnSg16::from_env()
+                crate::select::attn_sg16(vendor_id, !chosen.info.discrete, sg16_allowed, has_fp16)
             };
             let attn16_pin = attn16 != crate::pipelines::AttnSg16::Off && sg16_allowed;
-            if attn16 != crate::pipelines::AttnSg16::Off {
+            if attn16 != crate::pipelines::AttnSg16::Off && std::env::var_os("OCAK_VK_ATTN_SG16").is_some() {
                 eprintln!(
                     "ocak: prompt attention uses its 16-lane builds{}",
                     if attn16_pin {

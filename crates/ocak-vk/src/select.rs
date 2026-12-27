@@ -1,4 +1,5 @@
 //! Kernel-selection helpers, tuning knobs (environment variables read once) and tile sizes.
+use crate::pipelines::AttnSg16;
 use crate::*;
 
 /// Weight formats with a tiled prefill matmul (`qmm_tiled.comp`), in `Pipelines::qmmt` order.
@@ -322,6 +323,36 @@ fn qmm_any_width_default(vendor_id: u32, integrated: bool) -> bool {
     vendor_id == 0x8086 && integrated
 }
 
+/// Whether the DeltaNet and prompt attention kernels run at 16 lanes by default. At 32 lanes they run out of registers on
+/// Intel Xe: on an Iris Xe a 976-token prompt of Ornith-1.5-35B-A3B Q4_K_M went from 101 to 163 tok/s (issue #9). Only on
+/// Intel's integrated GPUs that can be pinned to 16 lanes; Arc cards are unmeasured.
+fn sg16_default(vendor_id: u32, integrated: bool, can_pin: bool) -> bool {
+    vendor_id == 0x8086 && integrated && can_pin
+}
+
+/// 16-lane DeltaNet kernels; `OCAK_VK_DELTANET_SG16=0|1` overrides the default.
+pub(crate) fn deltanet_sg16(vendor_id: u32, integrated: bool, can_pin: bool) -> bool {
+    match std::env::var("OCAK_VK_DELTANET_SG16").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => sg16_default(vendor_id, integrated, can_pin),
+    }
+}
+
+/// 16-lane prompt attention, in packed fp16 where the GPU has it; `OCAK_VK_ATTN_SG16=0|1|2` overrides the default.
+pub(crate) fn attn_sg16(vendor_id: u32, integrated: bool, can_pin: bool, fp16: bool) -> AttnSg16 {
+    match std::env::var("OCAK_VK_ATTN_SG16").as_deref() {
+        Ok("0") => AttnSg16::Off,
+        Ok("1") => AttnSg16::On,
+        Ok("2") => AttnSg16::Packed,
+        _ => match (sg16_default(vendor_id, integrated, can_pin), fp16) {
+            (false, _) => AttnSg16::Off,
+            (true, false) => AttnSg16::On,
+            (true, true) => AttnSg16::Packed,
+        },
+    }
+}
+
 /// Pinned to 32 lanes, the tiled matmuls never pay on Intel's integrated GPUs: on an Iris Xe the matvecs are 2.9x / 2.3x / 2.9x as fast for 35 /
 /// 183 / 976 tokens (Ornith-1.5-35B-A3B Q4_K_M, issue #9). Arc cards are unmeasured: only short batches avoid them.
 fn qmmt_default(vendor_id: u32, integrated: bool, any_width: bool) -> u32 {
@@ -371,6 +402,20 @@ mod tests {
         assert!(super::use_mmq_prefill_default(0x1002, false, false));
         assert!(super::use_mmq_prefill_default(0x8086, true, false));
         assert!(super::use_mmq_prefill_default(0x10de, false, true));
+    }
+
+    #[test]
+    fn sixteen_lanes_only_on_intel_integrated_gpus() {
+        assert!(super::sg16_default(0x8086, true, true));
+        // Arc cards, a driver that cannot pin 16 lanes, AMD APUs and NVIDIA.
+        for (vendor, integrated, can_pin) in [
+            (0x8086, false, true),
+            (0x8086, true, false),
+            (0x1002, true, true),
+            (0x10de, false, true),
+        ] {
+            assert!(!super::sg16_default(vendor, integrated, can_pin));
+        }
     }
 
     #[test]

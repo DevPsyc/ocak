@@ -668,83 +668,43 @@ impl CpuExec {
         if ru {
             rotate_input(hd, &l.up, &mut xu);
         }
-        let k_g = l.gate.n_cols();
-        let k_u = l.up.n_cols();
-        let k_d = l.down.n_cols();
-        let rb_g = l.gate.row_bytes();
-        let rb_u = l.up.row_bytes();
-        let act_g = if ocak_cpu::q8::enabled() && ocak_cpu::q8::supported(l.gate.ty) && k_g.is_multiple_of(32) {
-            let mut q = ocak_cpu::q8::Q8Act::default();
-            q.quantize(&xg[..k_g]);
-            Some(q)
-        } else {
-            None
-        };
-        let act_u = if !rg && !ru && k_u == k_g && ocak_cpu::q8::supported(l.up.ty) && act_g.is_some() {
-            None
-        } else if ocak_cpu::q8::enabled() && ocak_cpu::q8::supported(l.up.ty) && k_u.is_multiple_of(32) {
-            let mut q = ocak_cpu::q8::Q8Act::default();
-            q.quantize(&xu[..k_u]);
-            Some(q)
-        } else {
-            None
-        };
-        let up_act = if !rg && !ru && k_u == k_g && ocak_cpu::q8::supported(l.up.ty) {
-            act_g.as_ref()
-        } else {
-            act_u.as_ref()
-        };
-        let ne = self.cfg.n_embd;
-        let swiglu_oai = self.cfg.spec().swiglu_oai;
-        let mut parts = vec![0.0f32; sel.len() * ne];
-        #[derive(Copy, Clone)]
-        struct SyncMutF32(*mut f32);
-        impl SyncMutF32 {
-            #[inline(always)]
-            fn ptr(self) -> *mut f32 {
-                self.0
-            }
-        }
-        // SAFETY: Each expert slot `ei` owns strictly disjoint slice `parts[ei * ne..(ei + 1) * ne]`.
-        unsafe impl Sync for SyncMutF32 {}
-        unsafe impl Send for SyncMutF32 {}
-        let parts_ptr = SyncMutF32(parts.as_mut_ptr());
-        ocak_cpu::pool::parallel_for(sel.len(), |ei| {
-            let e = sel[ei];
-            let mut g = vec![0f32; m.n_ff_exp];
-            let mut u = vec![0f32; m.n_ff_exp];
-            let mut a = vec![0f32; m.n_ff_exp];
-            if let Some(aq) = act_g.as_ref() {
-                ocak_cpu::q8::rows_dot_q8(l.gate.ty, &gd[e * gs..(e + 1) * gs], rb_g, aq, &mut g);
-            } else {
-                ocak_cpu::gemv::gemv_serial(l.gate.ty, &gd[e * gs..(e + 1) * gs], &xg, &mut g, k_g, m.n_ff_exp);
-            }
-            if let Some(aq) = up_act {
-                ocak_cpu::q8::rows_dot_q8(l.up.ty, &ud[e * us..(e + 1) * us], rb_u, aq, &mut u);
-            } else {
-                ocak_cpu::gemv::gemv_serial(l.up.ty, &ud[e * us..(e + 1) * us], &xu, &mut u, k_u, m.n_ff_exp);
-            }
+        let (ne, ff) = (self.cfg.n_embd, m.n_ff_exp);
+        let ns = sel.len();
+        let (mut gs_out, mut us_out) = (vec![0f32; ns * ff], vec![0f32; ns * ff]);
+        let gate = sel.iter().zip(gs_out.chunks_exact_mut(ff));
+        let gate = gate.map(|(&e, y)| (l.gate.ty, &gd[e * gs..(e + 1) * gs], &xg[..l.gate.n_cols()], y));
+        let up_x = if rg || ru || l.up.n_cols() != l.gate.n_cols() { &xu } else { &xg };
+        let up = sel.iter().zip(us_out.chunks_exact_mut(ff));
+        let up = up.map(|(&e, y)| (l.up.ty, &ud[e * us..(e + 1) * us], &up_x[..l.up.n_cols()], y));
+        ocak_cpu::gemv_each(&mut gate.chain(up).collect::<Vec<_>>());
+        let mut acts = vec![0f32; ns * ff];
+        for (i, &e) in sel.iter().enumerate() {
+            let r = i * ff..(i + 1) * ff;
+            let (g, u, a) = (&mut gs_out[r.clone()], &mut us_out[r.clone()], &mut acts[r]);
             if let Some(gb) = &l.gate_exps_b {
-                ops::add(&mut g, &gb[e * m.n_ff_exp..(e + 1) * m.n_ff_exp]);
+                ops::add(g, &gb[e * ff..(e + 1) * ff]);
             }
             if let Some(ub) = &l.up_exps_b {
-                ops::add(&mut u, &ub[e * m.n_ff_exp..(e + 1) * m.n_ff_exp]);
+                ops::add(u, &ub[e * ff..(e + 1) * ff]);
             }
-            if swiglu_oai {
-                ops::swiglu_oai(&g, &u, &mut a, 1.702, 7.0);
+            if self.cfg.spec().swiglu_oai {
+                ops::swiglu_oai(g, u, a, 1.702, 7.0);
             } else {
-                ops::swiglu(&g, &u, &mut a);
+                ops::swiglu(g, u, a);
             }
             if rd {
-                rotate_input(hd, &l.down, &mut a);
+                rotate_input(hd, &l.down, a);
             }
-            // SAFETY: Disjoint per-expert output slice `ei * ne .. (ei + 1) * ne`.
-            let d = unsafe { std::slice::from_raw_parts_mut(parts_ptr.ptr().add(ei * ne), ne) };
-            ocak_cpu::gemv::gemv_serial(l.down.ty, &dd[e * ds..(e + 1) * ds], &a, d, k_d, ne);
+        }
+        let mut parts = vec![0f32; ns * ne];
+        let down = sel.iter().zip(acts.chunks_exact(ff)).zip(parts.chunks_exact_mut(ne));
+        let down = down.map(|((&e, a), y)| (l.down.ty, &dd[e * ds..(e + 1) * ds], a, y));
+        ocak_cpu::gemv_each(&mut down.collect::<Vec<_>>());
+        for (i, &e) in sel.iter().enumerate() {
             if let Some(db) = &l.down_exps_b {
-                ops::add(d, &db[e * ne..(e + 1) * ne]);
+                ops::add(&mut parts[i * ne..(i + 1) * ne], &db[e * ne..(e + 1) * ne]);
             }
-        });
+        }
         for (ei, &w) in weights.iter().enumerate() {
             ops::axpy_f32(out, &parts[ei * ne..(ei + 1) * ne], w);
         }
@@ -1388,9 +1348,7 @@ impl CpuExec {
             for slot in 0..m.n_used {
                 let w = wts[t * m.n_used + slot];
                 let so = &slot_out[(t * m.n_used + slot) * e..(t * m.n_used + slot + 1) * e];
-                for (ov, v) in o.iter_mut().zip(so) {
-                    *ov += w * v;
-                }
+                ops::axpy_f32(o, so, w);
             }
         }
         if let Some([sg, su, sd]) = &l.shexp {
@@ -1409,11 +1367,9 @@ impl CpuExec {
             if let Some(gw) = &l.shexp_gate_inp {
                 for t in 0..n {
                     let xr = &xn[t * e..(t + 1) * e];
-                    let dot: f32 = gw.iter().zip(xr).map(|(a, b)| a * b).sum();
+                    let dot = ops::dot_f32(gw, xr);
                     let s = 1.0 / (1.0 + (-dot).exp());
-                    for (o, v) in out[t * e..(t + 1) * e].iter_mut().zip(&d_sh[t * e..(t + 1) * e]) {
-                        *o += s * v;
-                    }
+                    ops::axpy_f32(&mut out[t * e..(t + 1) * e], &d_sh[t * e..(t + 1) * e], s);
                 }
             } else {
                 ops::add(out, &d_sh);

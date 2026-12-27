@@ -200,6 +200,22 @@ rewrote `0.693_359_375_f32` to the bit-identical expression `710.0_f32 / 1024.0_
 (`17.4` / `14.2 tok/s`, identical with `OCAK_CPU_SPIN=0` and `OCAK_CPU_KV_F32=1`); clean idle
 decode measurements from `f198e11` (`23.2` / `15.8–16.35 tok/s`) are shown above.
 
+### Desktop review (Ryzen 5 5600, 12 threads, DDR4)
+
+Checked before merging, at temperature 0 against master, prompts of 1,000 tokens:
+
+- **Spinning worker pool: now off by default** (`OCAK_CPU_SPIN=1` turns it on). On the 5600 it gained nothing (-4 to +4%),
+  and next to 4 busy threads of other programs decode fell from 27 to 6 tok/s (Qwen3 1.7B), because every step waited for
+  every worker, also one that was not running. Workers now join a step only while it is open, and only those that joined
+  are waited for: 13 tok/s, still half of Rayon's. A panic in a worker now reaches the caller.
+- **MoE experts are split by rows** (`gemv_each`), not one thread per expert: models use 4-8 experts per token, so most
+  cores were idle (LFM2.5 8B-A1B decode 32 -> 23 tok/s). Now 32 -> 34.
+- Result: prompts Qwen3 1.7B 176 -> 211 tok/s, Qwen3.5-4B 84 -> 92, LFM2.5 8B-A1B 159 -> 179, MiniCPM5 15B 70 -> 80;
+  decode of dense models within 5%, MiniCPM5 15B 14 -> 18. With 4 busy threads prompts are 7-20% faster and decode 2-6%.
+- The `qmm_tiled` change also reaches discrete AMD cards (`PACK16`): within 2% on an RX 6700 XT.
+
+The speeds in the table above were measured on the laptop with the pool on.
+
 ### Round-2 Iteration Log (What Worked)
 
 | # | Commit | Summary & Why It Worked | Measured Effect (warm avg / interleaved A/B) |

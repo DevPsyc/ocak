@@ -655,6 +655,47 @@ pub fn gemv_multi(x: &[f32], k: usize, targets: &mut [(GgmlType, &[u8], &mut [f3
     });
 }
 
+/// Products with a matrix and an input each, `(type, matrix, x, y)`, such as the experts of a MoE layer: the rows of all
+/// of them are one parallel dispatch, so a few large matrices keep every core busy. Same results as one `gemv` each.
+pub fn gemv_each(jobs: &mut [(GgmlType, &[u8], &[f32], &mut [f32])]) {
+    let q8 = crate::q8::enabled()
+        && jobs
+            .iter()
+            .all(|(ty, _, x, _)| crate::q8::supported(*ty) && x.len().is_multiple_of(32));
+    if !q8 {
+        for (ty, w, x, y) in jobs.iter_mut() {
+            let m = y.len();
+            gemv(*ty, w, x, y, x.len(), m);
+        }
+        return;
+    }
+    const CHUNK: usize = 32;
+    // Jobs that follow each other with the same input share its quantized form.
+    let mut acts: Vec<crate::q8::Q8Act> = Vec::new();
+    let mut last: Option<*const [f32]> = None;
+    let mut parts = Vec::new(); // (job, first row, rows)
+    let mut mats = Vec::with_capacity(jobs.len());
+    for (j, (ty, w, x, y)) in jobs.iter_mut().enumerate() {
+        if last != Some(*x as *const [f32]) {
+            let mut a = crate::q8::Q8Act::default();
+            a.quantize(x);
+            acts.push(a);
+            last = Some(*x as *const [f32]);
+        }
+        let rb = ty.row_bytes(x.len()).expect("k not a multiple of the block size");
+        assert!(w.len() >= rb * y.len());
+        parts.extend((0..y.len()).step_by(CHUNK).map(|r| (j, r, CHUNK.min(y.len() - r))));
+        mats.push((*ty, *w, rb, acts.len() - 1, SyncMutF32(y.as_mut_ptr())));
+    }
+    crate::pool::parallel_for(parts.len(), |i| {
+        let (j, r0, len) = parts[i];
+        let (ty, w, rb, a, y) = mats[j];
+        // SAFETY: the parts are disjoint row ranges within the outputs, which the jobs borrow mutably.
+        let dst = unsafe { std::slice::from_raw_parts_mut(y.ptr().add(r0), len) };
+        crate::q8::rows_dot_q8(ty, &w[r0 * rb..(r0 + len) * rb], rb, &acts[a], dst);
+    });
+}
+
 /// Compute multiple `gemm` outputs sharing the exact same input batch `xs` (`n` vectors of width `k`)
 /// in a single `Q8Batch` quantization and a single Rayon parallel dispatch (zero heap allocation).
 pub fn gemm_multi(xs: &[f32], k: usize, n: usize, targets: &mut [(GgmlType, &[u8], &mut [f32], usize)]) {
@@ -1215,6 +1256,30 @@ mod tests {
             gemm(ty, &w, &xs, &mut a, k, m, n);
             gemm_serial(ty, &w, &xs, &mut b, k, m, n);
             assert_eq!(a, b, "{ty:?}");
+        }
+    }
+
+    #[test]
+    fn gemv_each_is_bit_identical_to_gemv() {
+        let mut rng = Lcg(91);
+        let (k, m) = (512usize, 70usize);
+        for tys in [
+            [GgmlType::Q4K, GgmlType::Q6K, GgmlType::IQ2S],
+            [GgmlType::Q4K, GgmlType::F16, GgmlType::Q8_0],
+        ] {
+            let xs: Vec<Vec<f32>> = (0..2).map(|_| (0..k).map(|_| rng.f()).collect()).collect();
+            let ws: Vec<Vec<u8>> = tys.iter().map(|&ty| random_rows(ty, k, m, &mut rng)).collect();
+            let mut ys = vec![vec![0f32; m]; 3];
+            let mut jobs: Vec<_> = (0..3)
+                .zip(ys.iter_mut())
+                .map(|(i, y)| (tys[i], &ws[i][..], &xs[i / 2][..], &mut y[..]))
+                .collect();
+            gemv_each(&mut jobs);
+            for i in 0..3 {
+                let mut want = vec![0f32; m];
+                gemv(tys[i], &ws[i], &xs[i / 2], &mut want, k, m);
+                assert_eq!(ys[i], want, "{:?}", tys[i]);
+            }
         }
     }
 

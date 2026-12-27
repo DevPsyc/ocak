@@ -835,7 +835,14 @@ impl HipExec {
         } else {
             upload_weight(&mut slab, &g, req_tensor(&g, "token_embd.weight")?, hdmd)?
         };
-        let out_norm = upload_f32(&mut slab, &g, &cfg.output_norm_name)?;
+        let out_norm = if cfg.logit_scale != 1.0 {
+            // The head is linear: the multiplier goes into the final norm.
+            let mut w = g.tensor_to_f32(req_tensor(&g, &cfg.output_norm_name)?);
+            w.iter_mut().for_each(|v| *v *= cfg.logit_scale);
+            slab.alloc_and_upload(bytemuck::cast_slice(&w))?
+        } else {
+            upload_f32(&mut slab, &g, &cfg.output_norm_name)?
+        };
         let rope_factors = if let Some(f) = cfg.rope_factor_table(&g) {
             slab.alloc_and_upload(bytemuck::cast_slice(&f))?
         } else {

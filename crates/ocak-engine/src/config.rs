@@ -151,6 +151,43 @@ impl MoeConfig {
     }
 }
 
+/// IBM Granite's four constants, turned into what the executors have anyway. A residual scale `r` in
+/// `x += r * f(norm(x))` goes away with `x / r` in place of `x`: the norms do not see the difference when their epsilon is
+/// divided by `r * r`.
+pub(crate) struct GraniteScales {
+    pub embd: f32,
+    pub eps: f32,
+    pub logit: f32,
+    /// On queries and keys both, against the usual `1 / sqrt(head_dim)`. The rotation carries it.
+    pub query_key: f32,
+}
+
+impl GraniteScales {
+    pub fn read(g: &GgufFile, eps: f32, head_dim: usize) -> Result<Self, EngineError> {
+        let get = |k: &str| {
+            let v = g.arch_f64(k).filter(|v| *v != 0.0).unwrap_or(1.0) as f32;
+            if v > 0.0 && v.is_finite() {
+                Ok(v)
+            } else {
+                Err(EngineError::Unsupported(format!("`{k}` is {v}")))
+            }
+        };
+        let residual = get("residual_scale")?;
+        let usual = 1.0 / (head_dim.max(1) as f32).sqrt();
+        let attention = g
+            .arch_f64("attention.scale")
+            .map(|v| v as f32)
+            .filter(|v| *v > 0.0)
+            .unwrap_or(usual);
+        Ok(Self {
+            embd: get("embedding_scale")? / residual,
+            eps: eps / (residual * residual),
+            logit: 1.0 / get("logit_scale")?,
+            query_key: (attention / usual).sqrt(),
+        })
+    }
+}
+
 /// Which attention layers of a decision model see the tokens after a position too (`attention.causal` false). Such a
 /// prompt has to run as one batch, and the model cannot write text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -423,6 +460,7 @@ impl ModelConfig {
             (Some(t), None) => g.try_tensor_to_f32(t).ok()?,
             (None, Some(yf)) => yf.clone(),
             (None, None) if self.rope_linear_factor != 1.0 => vec![self.rope_linear_factor; (self.n_rot / 2).max(1)],
+            (None, None) if self.rope_mscale != 1.0 => vec![1.0; (self.n_rot / 2).max(1)],
             (None, None) => return None,
         };
         v.push(self.rope_mscale);
@@ -564,7 +602,10 @@ impl ModelConfig {
 
         // Per-layer head_count_kv (scalar or int array for lfm2)
         let kv_arr = g.ints(&format!("{arch}.attention.head_count_kv"));
-        let kv_scalar = g.arch_u64("attention.head_count_kv").map(|v| v as usize).unwrap_or(n_head);
+        // Granite 4 writes the same count for every layer as an array.
+        let kv_same = kv_arr.filter(|a| a.iter().all(|v| *v > 0 && *v == a[0])).and_then(|a| a.first());
+        let kv_scalar = g.arch_u64("attention.head_count_kv").or(kv_same.map(|&v| v as u64));
+        let kv_scalar = kv_scalar.map(|v| v as usize).unwrap_or(n_head);
 
         let mut layer_kinds = Vec::with_capacity(n_layer);
         let mut n_kv_layers = 0usize;
@@ -890,7 +931,11 @@ impl ModelConfig {
                         .and_then(|a| a.first().map(|&v| v as u64))
                 })
                 .map(|v| v as usize)
-                .unwrap_or_else(|| req("feed_forward_length").map(|v| v as usize / n_used.max(1)).unwrap_or(0));
+                .unwrap_or_else(|| {
+                    // Granite gives the width of one expert, the others that of all the used ones.
+                    let parts = if spec.granite_scales { 1 } else { n_used.max(1) };
+                    req("feed_forward_length").map(|v| v as usize / parts).unwrap_or(0)
+                });
             // The sigmoid router (`moe_topk`) takes up to 512 experts, the softmax one (`moe_topk_softmax`) 256.
             let max_expert = if spec.moe == MoeStyle::SigmoidShared { 512 } else { 256 };
             if n_expert == 0 || n_used == 0 || n_used > n_expert || n_expert > max_expert || n_ff_exp == 0 {
@@ -1091,6 +1136,20 @@ impl ModelConfig {
                 .map(|v| [v[0] as usize, v[1] as usize, v[2] as usize, v[3] as usize]),
             arch,
         };
+
+        if spec.granite_scales {
+            if g.arch_bool("rope.scaling.finetuned") == Some(false) {
+                return Err(EngineError::Unsupported("a Granite model without positions".into()));
+            }
+            let s = GraniteScales::read(g, cfg.eps, cfg.head_dim)?;
+            (cfg.embd_scale, cfg.eps, cfg.post_eps, cfg.logit_scale, cfg.rope_mscale) = (s.embd, s.eps, s.eps, s.logit, s.query_key);
+            // The magnitude is part of the factor table.
+            for k in &mut cfg.layer_kinds {
+                if let LayerKind::FullAttn { use_rope_factors, .. } = k {
+                    *use_rope_factors = s.query_key != 1.0;
+                }
+            }
+        }
 
         cfg.check_sizes(g)?;
         if !spec.allows_custom_rope_scaling

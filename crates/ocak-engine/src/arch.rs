@@ -117,6 +117,8 @@ pub struct ArchSpec {
     pub post_norm_eps: f32,
     /// Logits are multiplied by `{arch}.logit_scale` before the soft-cap (`muse-glimmer`; folded into the final norm).
     pub logit_scale: bool,
+    /// IBM Granite's constants for embeddings, residuals, attention and logits (see `GraniteScales`).
+    pub granite_scales: bool,
     /// Clamped SwiGLU MoE activation (`gpt-oss`: `alpha = 1.702`, `limit = 7.0`).
     pub swiglu_oai: bool,
 }
@@ -159,6 +161,7 @@ impl ArchSpec {
             embd_rms_norm: false,
             post_norm_eps: 0.0,
             logit_scale: false,
+            granite_scales: false,
             swiglu_oai: false,
         }
     }
@@ -174,6 +177,19 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         use_rope_factors: true,
         use_rope_mscale: true,
         ..ArchSpec::base("phi3")
+    },
+    ArchSpec {
+        rope_mode: 0,
+        granite_scales: true,
+        ..ArchSpec::base("granite")
+    },
+    ArchSpec {
+        rope_mode: 0,
+        granite_scales: true,
+        moe: MoeStyle::Softmax,
+        hip_spills_experts: true,
+        moe_vram_reserve_mb: 2048,
+        ..ArchSpec::base("granitemoe")
     },
     ArchSpec {
         pre_norms: false,

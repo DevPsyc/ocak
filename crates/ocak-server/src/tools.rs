@@ -45,6 +45,8 @@ pub enum ToolDialect {
     /// OpenAI Harmony (gpt-oss): `<|start|>assistant to=functions.NAME<|channel|>commentary json<|message|>{...}<|call|>`,
     /// tools declared and results returned through the model's own Jinja template.
     Harmony,
+    /// Granite 4.0: Hermes' calls, tools declared and results returned through the model's own Jinja template.
+    Granite,
 }
 
 const LFM_TOOLS_OPEN: &str = "List of tools: [";
@@ -84,6 +86,8 @@ impl ToolDialect {
             Some(Self::MiniCpm5)
         } else if t.contains("truncate_history_thinking") && t.contains("<function=example_function_name>") {
             Some(Self::Qwen4)
+        } else if t.contains("<|start_of_role|>") && t.contains("<tool_call>") {
+            Some(Self::Granite)
         } else {
             None
         }
@@ -262,7 +266,7 @@ impl ToolChoice {
     /// The forced-call prefill is written in the Hermes layout, so other dialects do not use it.
     pub fn prefill_for(&self, dialect: ToolDialect) -> Option<String> {
         match dialect {
-            ToolDialect::Hermes => self.prefill(),
+            ToolDialect::Hermes | ToolDialect::Granite => self.prefill(),
             ToolDialect::QwenXml | ToolDialect::Qwen4 => match self {
                 Self::Required => Some("<tool_call>\n".to_string()),
                 Self::Named(n) => Some(format!("<tool_call>\n<function={}>\n", fenced_name(n))),
@@ -359,7 +363,7 @@ pub fn check_stop_sequences(stop: &[String]) -> Result<(), String> {
 /// reasoning. `None` when the user's own stop sequences already hold the tag (their stop then reports as usual).
 pub fn forced_call_stop(dialect: ToolDialect, call_prefix: &str, user_stops: &[String]) -> Option<&'static str> {
     let tag = match dialect {
-        ToolDialect::Hermes | ToolDialect::QwenXml | ToolDialect::Qwen4 => "</tool_call>",
+        ToolDialect::Hermes | ToolDialect::Granite | ToolDialect::QwenXml | ToolDialect::Qwen4 => "</tool_call>",
         ToolDialect::MiniCpm5 => "</function>",
         ToolDialect::Zyphra => ZYPHRA_CALL_CLOSE,
         _ => return None,
@@ -427,7 +431,8 @@ pub fn format_tools_system(tools: &[ToolDef], dialect: ToolDialect) -> String {
         | ToolDialect::Gcml
         | ToolDialect::ArgKey
         | ToolDialect::Lfm
-        | ToolDialect::Harmony => s.push_str(
+        | ToolDialect::Harmony
+        | ToolDialect::Granite => s.push_str(
             "</tools>\n\nFor each function call, return a json object with function name and arguments within \
              <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>",
         ),
@@ -481,6 +486,7 @@ pub fn inject_tools_system(msgs: &mut Vec<ChatMessage>, tools: &[ToolDef], diale
             | ToolDialect::Gcml
             | ToolDialect::ArgKey
             | ToolDialect::Harmony
+            | ToolDialect::Granite
     ) {
         // The model's own template declares the tools: hand it the OpenAI-shaped definitions.
         let defs: Vec<Value> = tools
@@ -1960,7 +1966,7 @@ fn enforce_strict_calls(calls: &mut [ParsedToolCall], tools: &[ToolDef]) {
 /// `tools` are the request's tool definitions (used to type Xing's untyped parameter text and enforce `strict: true`).
 pub fn parse_tool_calls(text: &str, id_prefix: &str, dialect: ToolDialect, tools: &[ToolDef]) -> (String, Vec<ParsedToolCall>) {
     let (clean, mut calls) = match dialect {
-        ToolDialect::Hermes => parse_tagged(text, "<tool_call>", "</tool_call>", &|b| parse_call_json(b, id_prefix)),
+        ToolDialect::Hermes | ToolDialect::Granite => parse_tagged(text, "<tool_call>", "</tool_call>", &|b| parse_call_json(b, id_prefix)),
         ToolDialect::Xing => parse_tagged(text, "<tool_call>", "</tool_call>", &|b| {
             parse_keyed_call(b, "param", tools, id_prefix)
         }),
@@ -2136,6 +2142,7 @@ mod tests {
             ToolDialect::ArgKey,
             ToolDialect::Lfm,
             ToolDialect::Harmony,
+            ToolDialect::Granite,
         ] {
             for role in [None, Some("system"), Some("developer")] {
                 let first = role.map(|r| json!({"role": r, "content": "be brief"}));
@@ -2704,6 +2711,16 @@ mod tests {
         assert_eq!(calls[0].arguments, json!({"command": "echo \"a < b\"\n1", "n": [1, 2]}));
         assert_eq!((calls[1].name.as_str(), &calls[1].arguments), ("now", &json!({})));
         assert_eq!(ToolDialect::for_model(TemplateFamily::Jinja, "gigachat4"), ToolDialect::Gcml);
+    }
+
+    #[test]
+    fn granite_calls_parse_and_detect() {
+        let own = "{%- if tools %}<|start_of_role|>system<|end_of_role|><tool_call></tool_call>{%- endif %}";
+        assert_eq!(ToolDialect::from_template(Some(own)), Some(ToolDialect::Granite));
+        let raw = "<tool_call>\n{\"name\": \"now\", \"arguments\": {\"zone\": \"UTC\"}}\n</tool_call>";
+        let (clean, calls) = parse_tool_calls(raw, "call_", ToolDialect::Granite, &[]);
+        assert_eq!((clean.as_str(), calls.len()), ("", 1));
+        assert_eq!((calls[0].name.as_str(), &calls[0].arguments), ("now", &json!({"zone": "UTC"})));
     }
 
     #[test]

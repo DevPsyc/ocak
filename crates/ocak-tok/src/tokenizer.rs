@@ -397,7 +397,8 @@ impl Tokenizer {
             own_pre: match pre {
                 "spark2_5" => Some(pre_tokenize_spark),
                 "flint" => Some(pre_tokenize_flint),
-                "gpt-2" | "gpt2" | "roberta-bpe" => Some(pre_tokenize_gpt2),
+                "gpt-2" | "gpt2" | "roberta-bpe" | "granite-docling" => Some(pre_tokenize_gpt2),
+                "refact" => Some(pre_tokenize_refact),
                 "raon" => Some(pre_tokenize_raon),
                 _ => None,
             },
@@ -1493,6 +1494,20 @@ fn is_punct_or_symbol(c: char) -> bool {
     )
 }
 
+/// StarCoder's: every digit alone, GPT-2's rule for the text between them.
+fn pre_tokenize_refact(text: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut words = |from: usize, to: usize| out.extend(pre_tokenize_gpt2(&text[from..to]).into_iter().map(|(a, b)| (from + a, from + b)));
+    let mut from = 0;
+    for (i, c) in text.char_indices().filter(|(_, c)| c.is_numeric()) {
+        words(from, i);
+        from = i + c.len_utf8();
+        words(i, from);
+    }
+    words(from, text.len());
+    out
+}
+
 /// GPT-2's pre-tokenizer: `'s|'t|'re|'ve|'m|'ll|'d | ' '?\p{L}+ | ' '?\p{N}+ | ' '?[^\s\p{L}\p{N}]+ | \s+(?!\S) | \s+`.
 fn pre_tokenize_gpt2(text: &str) -> Vec<(usize, usize)> {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
@@ -1744,6 +1759,13 @@ mod tekken_tests {
     }
 
     // Spark X2.5: single digits, CJK runs apart, a newline alone, ASCII punctuation sticks to the word after it.
+    #[test]
+    fn refact_splits_every_digit() {
+        let t = "abc 123 x9y  z";
+        let parts: Vec<&str> = super::pre_tokenize_refact(t).into_iter().map(|(a, b)| &t[a..b]).collect();
+        assert_eq!(parts, ["abc", " ", "1", "2", "3", " x", "9", "y", " ", " z"]);
+    }
+
     #[test]
     fn spark_splits_like_llama_cpp() {
         let split = |t: &'static str| -> Vec<&str> { super::pre_tokenize_spark(t).into_iter().map(|(s, e)| &t[s..e]).collect() };

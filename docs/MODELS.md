@@ -1,6 +1,6 @@
 # Supported models
 
-The 47 architectures Ocak runs natively, by the `general.architecture` name in the GGUF file, with the models each was made for and
+The 49 architectures Ocak runs natively, by the `general.architecture` name in the GGUF file, with the models each was made for and
 notes on its features, backends and limits. The short list is in the [README](../README.md#supported-models); speeds are in
 [BENCHMARKS.md](BENCHMARKS.md).
 
@@ -22,6 +22,8 @@ notes on its features, backends and limits. The short list is in the [README](..
 | `aion` | Relic-Y2K 20B Chat (Aion 2.3B untested) | dense; 1024-token sliding-window layers with a RoPE base of their own + global layers (4:1), QK-norm, tool calls listed as XML by the model's own template. Q4_K_M (14.0 GiB) does not fit a 12 GB card: 334 / 11 tok/s with the CPU computing part of every layer. Vulkan and CPU (HIP falls back to Vulkan) |
 | `qwen3moe` | Qwen3-30B-A3B (128 experts, 8 used) | softmax router + routed experts; experts spill to host memory on small GPUs; Vulkan, HIP and CPU |
 | `phi3` | Phi-3 / Phi-3.5 mini, Phi-4 (14B), Phi-4-mini | fused QKV and gate/up, LongRoPE |
+| `granite` | IBM Granite 4.2 (3B, 8B; 30B untested), 4.1, 4.0 (350M, 1B, Micro), 3.x | dense, with constants for embeddings, residuals, attention and logits; tool calls; 4.2 answers with thinking on or off. Q4_K_M on an RX 6700 XT: 4.2 3B about 140 tok/s, 8B about 67 tok/s; Vulkan, HIP and CPU |
+| `granitemoe` | IBM Granite 3.0 / 3.1 1B-A400M (32 experts, 8 used), 3B-A800M (untested) | the same with softmax-routed experts; Vulkan, HIP and CPU |
 | `olmo2` | OLMo 2 0425 1B (and larger) | no pre-norms, whole-vector QK-norm; Vulkan, HIP and CPU |
 | `gemma2` | Gemma 2 2B / 9B (27B not supported) | attention and final logit soft-caps, local/global alternation; Vulkan, HIP and CPU |
 | `llama`, `qwen2`, `qwen3` | MiniCPM5, Llama, Qwen2, Qwen3 (0.6B-32B dense) | dense GQA, QK-norm; Qwen3-Embedding works on `/v1/embeddings`, Qwen3-Reranker (GGUFs with `cls.output`) on `/v1/rerank` |

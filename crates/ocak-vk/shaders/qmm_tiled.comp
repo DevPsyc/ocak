@@ -61,7 +61,12 @@ shared float ws[BK * WS];
 shared float xs[BK * XS];
 #else
 shared float16_t ws[BK * WS];
+#ifdef PACK16
 shared float16_t xs[BK * XS];
+#else
+// Activations of a few channels can pass FP16's 65504 (Granite 4.0 350M).
+shared float xs[BK * XS];
+#endif
 #endif
 
 #include "dequant8.glsl"
@@ -124,7 +129,7 @@ void main() {
             for (uint i = 0u; i < 8u; i++) ws[(ld_seg + i) * WS + ld_line + 64u * p] = float16_t(v[i]);
 #endif
         }
-#ifdef F32_SMEM
+#ifndef PACK16
         for (uint i = 0u; i < SEGL; i++) xs[(x_seg + i) * XS + x_line] = x[xb + k0 + i];
 #else
         for (uint i = 0u; i < SEGL; i++) xs[(x_seg + i) * XS + x_line] = float16_t(x[xb + k0 + i]);
@@ -139,7 +144,7 @@ void main() {
             for (uint j = 0u; j < TN; j++) xr[j] = xs[kk * XS + ty * TN + j];
 #else
             for (uint i = 0u; i < TM; i++) wr[i] = float(ws[kk * WS + tx * TM + i]);
-            for (uint j = 0u; j < TN; j++) xr[j] = float(xs[kk * XS + ty * TN + j]);
+            for (uint j = 0u; j < TN; j++) xr[j] = xs[kk * XS + ty * TN + j];
 #endif
             for (uint j = 0u; j < TN; j++)
                 for (uint i = 0u; i < TM; i++) acc[j][i] = fma(wr[i], xr[j], acc[j][i]);

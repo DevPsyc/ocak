@@ -1073,7 +1073,7 @@ fn corrupt(rng: &mut Rng) -> Vec<u8> {
         }
     }
     if rng.below(2) == 0 {
-        const ARCHS: [&str; 27] = [
+        const ARCHS: [&str; 29] = [
             "qwen2",
             "qwen3",
             "gemma2",
@@ -1101,6 +1101,8 @@ fn corrupt(rng: &mut Rng) -> Vec<u8> {
             "sensenova_loop",
             "gigachat4",
             "raon1",
+            "granite",
+            "granitemoe",
         ];
         m = m.arch(ARCHS[rng.below(ARCHS.len())]);
     }

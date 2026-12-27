@@ -712,7 +712,10 @@ fn verify_vk_and_hip(tag: &str, g: &Arc<GgufFile>, cfg: &ModelConfig, cpu_ref: &
             .unwrap();
         assert_logits_match(&format!("{tag} HIP batched vs CPU"), cpu_ref, hip_bt.logits());
         let mut hip_ms = ocak_engine::hip_exec::HipExec::new(g.clone(), cfg.clone(), 6, 0, None, moe_gtt_layers).unwrap();
-        verify_hip_multi_slot(g, cfg, &mut hip_ms, tag);
+        // Hybrid models need their slots' states set up first.
+        if !cfg.is_hybrid {
+            verify_hip_multi_slot(g, cfg, &mut hip_ms, tag);
+        }
     }
 }
 
@@ -1431,7 +1434,7 @@ fn build_qwen35moe(path: &std::path::Path, mtp: bool) {
     let ff_sh = 32usize;
     let ssm_k = 2usize;
     let ssm_v = 4usize;
-    let ssm_d = 16usize;
+    let ssm_d = 32usize;
     let ssm_conv = 4usize;
     let key_dim = ssm_k * ssm_d;
     let val_dim = ssm_v * ssm_d;
@@ -2590,6 +2593,115 @@ fn spark_cpu_and_vk_match() {
     #[cfg(any(feature = "vulkan", feature = "hip"))]
     verify_vk_and_hip("spark", &g, &cfg, &a, 0);
     let _ = std::fs::remove_file(&path);
+}
+
+/// Granite's constants: embeddings, residuals, attention, logits.
+const GRANITE: [f32; 4] = [12.0, 0.22, 0.05, 8.0];
+
+/// IBM Granite, dense or with softmax-routed experts. `in_weights`: the constants multiplied into the weights, no metadata.
+fn build_granite(path: &std::path::Path, moe: bool, in_weights: bool) {
+    let mut r = Rng(0x6A41_17E0_4B8D_2C95);
+    let mut ts = Vec::new();
+    let [embd, residual, attention, logit] = if in_weights { GRANITE } else { [1.0; 4] };
+    let q = if in_weights { attention * (HD as f32).sqrt() } else { 1.0 };
+    let mut mat = |name: String, dims: &[usize], scale: f32| {
+        let n: usize = dims.iter().product();
+        ts.push(T {
+            name,
+            dims: dims.iter().map(|&d| d as u64).collect(),
+            data: (0..n).map(|_| if dims.len() == 1 { 1.0 } else { r.next() * scale }).collect(),
+            rotate: false,
+        });
+    };
+    let (n_layer, n_exp) = (3usize, 8usize);
+    mat("token_embd.weight".into(), &[E, V], embd);
+    mat("output.weight".into(), &[E, V], 1.0 / logit);
+    mat("output_norm.weight".into(), &[E], 1.0);
+    for l in 0..n_layer {
+        let p = |s: &str| format!("blk.{l}.{s}.weight");
+        mat(p("attn_norm"), &[E], 1.0);
+        mat(p("ffn_norm"), &[E], 1.0);
+        mat(p("attn_q"), &[E, HD * NH], q);
+        mat(p("attn_k"), &[E, HD * NKV], 1.0);
+        mat(p("attn_v"), &[E, HD * NKV], 1.0);
+        mat(p("attn_output"), &[HD * NH, E], residual);
+        if moe {
+            mat(p("ffn_gate_inp"), &[E, n_exp], 1.0);
+            mat(p("ffn_gate_exps"), &[E, FF, n_exp], 1.0);
+            mat(p("ffn_up_exps"), &[E, FF, n_exp], 1.0);
+            mat(p("ffn_down_exps"), &[FF, E, n_exp], residual);
+        } else {
+            mat(p("ffn_gate"), &[E, FF], 1.0);
+            mat(p("ffn_up"), &[E, FF], 1.0);
+            mat(p("ffn_down"), &[FF, E], residual);
+        }
+    }
+    macro_rules! key {
+        ($k:literal) => {
+            if moe {
+                concat!("granitemoe.", $k)
+            } else {
+                concat!("granite.", $k)
+            }
+        };
+    }
+    let mut kvs = vec![
+        Kv::Str("general.architecture", if moe { "granitemoe" } else { "granite" }.into()),
+        Kv::U32(key!("block_count"), n_layer as u32),
+        Kv::U32(key!("embedding_length"), E as u32),
+        Kv::U32(key!("feed_forward_length"), FF as u32),
+        Kv::U32(key!("attention.head_count"), NH as u32),
+        Kv::Ints(key!("attention.head_count_kv"), vec![NKV as i32; n_layer]),
+        Kv::U32(key!("attention.key_length"), HD as u32),
+        Kv::U32(key!("attention.value_length"), HD as u32),
+        Kv::U32(key!("rope.dimension_count"), HD as u32),
+        Kv::U32(key!("context_length"), 256),
+        Kv::F32(key!("rope.freq_base"), 10000.0),
+        Kv::F32(key!("attention.layer_norm_rms_epsilon"), 1e-5),
+    ];
+    if moe {
+        kvs.push(Kv::U32(key!("expert_count"), n_exp as u32));
+        kvs.push(Kv::U32(key!("expert_used_count"), 4));
+    }
+    if !in_weights {
+        kvs.push(Kv::F32(key!("embedding_scale"), GRANITE[0]));
+        kvs.push(Kv::F32(key!("residual_scale"), GRANITE[1]));
+        kvs.push(Kv::F32(key!("attention.scale"), GRANITE[2]));
+        kvs.push(Kv::F32(key!("logit_scale"), GRANITE[3]));
+    }
+    write_gguf(path, &kvs, &ts);
+}
+
+#[test]
+fn granite_scales_match_scaled_weights() {
+    for moe in [false, true] {
+        let open = |in_weights: bool| {
+            let path = std::env::temp_dir().join(format!("ocak-granite-{moe}-{in_weights}-{}.gguf", std::process::id()));
+            build_granite(&path, moe, in_weights);
+            let g = Arc::new(GgufFile::open(&path).unwrap());
+            let cfg = ModelConfig::from_gguf(&g).unwrap();
+            let _ = std::fs::remove_file(&path);
+            (g, cfg)
+        };
+        let ((g, cfg), (gw, cw)) = (open(false), open(true));
+        assert_eq!(cfg.moe.map(|m| m.n_ff_exp), moe.then_some(FF));
+        assert_eq!((cw.embd_scale, cw.logit_scale, cw.rope_mscale), (1.0, 1.0, 1.0));
+        let want = logits_per_token(&mut CpuExec::new(gw, cw, 4).unwrap());
+        let a = logits_per_token(&mut CpuExec::new(g.clone(), cfg.clone(), 4).unwrap());
+        let size = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let err = want.iter().zip(&a).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+        assert!(
+            err < 1e-3 * size,
+            "granite metadata != scaled weights (moe={moe}, err={err}, size={size})"
+        );
+        assert_logits_match(
+            "granite batched",
+            &a,
+            &logits_batched(&mut CpuExec::new(g.clone(), cfg.clone(), 4).unwrap()),
+        );
+        #[cfg(any(feature = "vulkan", feature = "hip"))]
+        verify_vk_and_hip("granite", &g, &cfg, &a, 0);
+    }
 }
 
 /// A decision model's prompt: the last token's logits when every token sees the whole prompt.

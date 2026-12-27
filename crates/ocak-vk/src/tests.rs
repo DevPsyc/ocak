@@ -4783,3 +4783,32 @@ fn packed_matrices_match_cpu() {
         }
     }
 }
+
+/// A few activation channels can be larger than FP16 can hold.
+#[test]
+fn tiled_float_matmul_takes_large_activations() {
+    let c = ctx();
+    let mut rng = Lcg(77);
+    let (k, m, nb) = (256usize, 96usize, 64usize);
+    let mut x: Vec<f32> = (0..nb * k).map(|_| rng.f()).collect();
+    (0..nb).for_each(|t| x[t * k + 7] = 100_000.0);
+    let bx = c.create_device_buffer((x.len() * 4) as u64).unwrap();
+    c.upload(&bx, 0, bytemuck::cast_slice(&x)).unwrap();
+    let by = c.create_device_buffer((nb * m * 4) as u64).unwrap();
+    for ty in [WType::BF16, WType::F16, WType::F32] {
+        let w = rand_weights(ty, k, m, &mut rng);
+        let bw = c.create_device_buffer(w.len() as u64).unwrap();
+        c.upload(&bw, 0, &w).unwrap();
+        let mut rec = c.begin();
+        rec.qmm(ty, &bw, 0, &bx, 0, &by, 0, k as u32, m as u32, nb as u32);
+        rec.finish_and_wait().unwrap();
+        let (mut got, mut want) = (vec![0f32; nb * m], vec![0f32; m]);
+        c.download(&by, 0, bytemuck::cast_slice_mut(&mut got)).unwrap();
+        for t in 0..nb {
+            ocak_cpu::gemv_f32(ty.ggml(), &w, &x[t * k..(t + 1) * k], &mut want, k, m);
+            for (g, w) in got[t * m..].iter().zip(&want) {
+                assert!((g - w).abs() < 1e-3 * w.abs() + 0.1, "{ty:?} token {t}: {g} vs {w}");
+            }
+        }
+    }
+}

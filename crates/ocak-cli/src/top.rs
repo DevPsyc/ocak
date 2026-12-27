@@ -181,8 +181,56 @@ pub(crate) fn term_size() -> (usize, usize) {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn term_size() -> (usize, usize) {
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    #[repr(C)]
+    #[derive(Default)]
+    struct Coord {
+        x: i16,
+        y: i16,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct SmallRect {
+        left: i16,
+        top: i16,
+        right: i16,
+        bottom: i16,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct ConsoleScreenBufferInfo {
+        size: Coord,
+        cursor_pos: Coord,
+        attrs: u16,
+        window: SmallRect,
+        max_window_size: Coord,
+    }
+    extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> *mut std::ffi::c_void;
+        fn GetConsoleScreenBufferInfo(handle: *mut std::ffi::c_void, info: *mut ConsoleScreenBufferInfo) -> i32;
+    }
+    // SAFETY: `STD_OUTPUT_HANDLE` is a constant; `info` is a correctly sized, initialized out-struct.
+    unsafe {
+        let handle = GetStdHandle(STD_OUTPUT_HANDLE);
+        if !handle.is_null() && handle != (-1isize) as *mut std::ffi::c_void {
+            let mut info = ConsoleScreenBufferInfo::default();
+            if GetConsoleScreenBufferInfo(handle, &mut info) != 0 {
+                let cols = info.window.right.saturating_sub(info.window.left).saturating_add(1);
+                let rows = info.window.bottom.saturating_sub(info.window.top).saturating_add(1);
+                if cols > 0 && rows > 0 {
+                    return (cols as usize, rows as usize);
+                }
+            }
+        }
+    }
+    let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(d);
+    (env("COLUMNS", 100), env("LINES", 40))
+}
+
 /// Without a size query here, `COLUMNS` / `LINES` when the shell exports them, else a common size.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn term_size() -> (usize, usize) {
     let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(d);
     (env("COLUMNS", 100), env("LINES", 40))
@@ -786,5 +834,12 @@ mod tests {
         assert_eq!(visible_len(&bar(0.5, 10, "", &p)), 10);
         assert_eq!(visible_len(&bar(1.5, 10, "", &p)), 10);
         assert_eq!(sparkline(&VecDeque::from(vec![0.0, 1.0, 0.5]), 2), "█▅");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_term_size_returns_positive_bounds() {
+        let (w, h) = term_size();
+        assert!(w > 0 && h > 0, "got ({w}, {h})");
     }
 }

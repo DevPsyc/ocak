@@ -1159,6 +1159,37 @@ async fn malformed_tool_choice_is_rejected() {
 }
 
 #[tokio::test]
+async fn invalid_embeddings_input_is_rejected() {
+    let dir = std::env::temp_dir().join(format!("ocak-bad-embeddings-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf(&dir.join("tiny.gguf"));
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    }));
+
+    let invalid = "non-empty string";
+    let cases = [
+        (json!(null), invalid),
+        (json!({"text": "hi"}), invalid),
+        (json!(""), invalid),
+        (json!([]), invalid),
+        (json!([""]), invalid),
+        (json!(["hi", 1]), invalid),
+        (json!(vec!["hi"; 257]), "at most 256"),
+    ];
+    for (input, message) in cases {
+        let (st, body) = call(&app, "POST", "/v1/embeddings", Some(json!({ "model": "tiny", "input": input }))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{input}: {body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["error"]["type"], "invalid_request_error");
+        assert!(v["error"]["message"].as_str().unwrap().contains(message), "{input}: {body}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn attachments_round_trip_by_content_hash() {
     let dir = std::env::temp_dir().join(format!("ocak-att-http-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

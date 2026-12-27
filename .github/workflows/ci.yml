@@ -3,13 +3,23 @@ name: CI
 on:
   push:
     branches: [master, main]
+    paths-ignore: ["docs/**", "*.md"]
   pull_request:
+    paths-ignore: ["docs/**", "*.md"]
 
 permissions:
   contents: read
 
+# A new push to a pull request cancels its older run; every push to master runs to the end.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
+  # The tests run for seconds and compile for minutes.
+  CARGO_PROFILE_TEST_OPT_LEVEL: 1
+  CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
   check-and-test:
@@ -29,6 +39,12 @@ jobs:
         with:
           toolchain: 1.97.0
           components: clippy, rustfmt
+
+      - name: Cache dependencies
+        # Pull requests read the cache of master.
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Formatting
         run: cargo fmt --all -- --check
@@ -69,10 +85,29 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12
         with:
           toolchain: 1.97.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Build
         run: cargo build --release -p ocak-cli
       - name: Third-party licence list (release packages)
         run: python ci/third_party_licenses.py "$env:RUNNER_TEMP/licenses.txt"
+
+  windows-tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: humbletim/setup-vulkan-sdk@c25f41106918cde0bf347e6f201277392b3a9e9d # v1.2.1
+        with:
+          vulkan-query-version: 1.4.309.0
+          vulkan-components: Vulkan-Headers, SPIRV-Headers, SPIRV-Tools, Glslang
+          vulkan-use-cache: true
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12
+        with:
+          toolchain: 1.97.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Unit tests (non-GPU crates)
         run: |
           cargo test --workspace --exclude ocak-vk --exclude ocak-server --exclude ocak-engine

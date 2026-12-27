@@ -24,9 +24,9 @@ On Windows, or to run them one by one:
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -A clippy::too_many_arguments \
   -A clippy::needless_range_loop -A clippy::type_complexity -D warnings
-RUSTFLAGS="-D warnings" cargo check --workspace --no-default-features
+cargo check -p ocak-engine --no-default-features
 cargo test --workspace --exclude ocak-vk
-cargo test -p ocak-vk --lib -- shader_limits
+cargo test --workspace --lib -- shader_limits
 ```
 
 CI has no GPU. For changes to shaders, executors or the KV cache, also run `cargo test -p ocak-vk --lib` and try a

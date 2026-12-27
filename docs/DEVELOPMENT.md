@@ -360,7 +360,7 @@ Decided against, or not possible here, with the reason:
   and Gemma 2 all run on Vulkan, HIP and CPU. Attention logit soft-capping runs in all attention kernels on both Vulkan (including flash prefill `attention_prefill.comp`) and HIP (split-K, flash prefill, plain, and slots). Gemma 2 27B is rejected (its query scale cannot be folded into QK-norm weights
   because Gemma 2 has no QK-norm).
 - **HIP on RDNA3 / RDNA4**: all kernel modules compile for gfx1100 and gfx1201 through a source rewrite applied only
-  on those targets (`prelude::portable_for_rdna3`); never run on that hardware.
+  on those targets (`prelude::portable_for_rdna3`). Run on an RX 9060 XT (gfx1200); never run on RDNA3 or gfx1201.
 - **Vulkan memory sub-allocation** (suggested in a review): not done. The largest models here have ~1000 tensors, so
   ~1100 `vkAllocateMemory` calls against a driver limit of 4096 (NVIDIA, AMD and Intel all report at least that),
   and per-allocation padding is a fraction of a percent of VRAM. A sub-allocator also has to give blocks back when a

@@ -450,10 +450,13 @@ GLM-4.7-Flash looks wrong on small samples and is not: a handful of tokens per h
   - **Audit items already present / unused**: `HipIqKernels` already had exact-batch `qmv1/2/3`; `attention_f16` (`dense_ops.rs:1139`) is unused by all production executors (only `attention_split_f16_meta` and `attention_prefill_f16` are used, both already LDS-staged).
 - **Phase 4 (Maintainability)**: unified `prelude.rs` (`HIP_PRELUDE` + 23-format `HIP_DEQUANT_ELEM` + `compute_split_k`), eliminating ~700 lines of duplicated HIP C++ and fixing missing IQ1/IQ2/IQ3_XXS dequant cases in `dense_ops.rs`; zero clippy warnings in `ocak-hip`; updated `README.md`.
 
-## HIP on RDNA3 / RDNA4 (compile-checked, not run)
+## HIP on RDNA3 / RDNA4
 The original kernel source failed HIPRTC on gfx1100 (`__builtin_amdgcn_sdot4 needs target feature dot1-insts`) and on
-gfx1201 (the `s_barrier` inline asm is not supported). `prelude::portable_for_rdna3` now rewrites those pieces (byte-wise
-dot product, `__syncthreads` barrier) when the device is gfx11 or gfx12; all five kernel modules compile for gfx1100 and
-gfx1201. It has not been run on that hardware, so performance and numerics there are unverified.
+gfx1201 (the `s_barrier` inline asm is not supported). `prelude::portable_for_rdna3` now rewrites those pieces (`sudot4`
+with both operands signed, `__syncthreads` barrier) when the device is gfx11 or gfx12; all five kernel modules compile
+for gfx1100 and gfx1201. On an RX 9060 XT (gfx1200, ROCm 7.2) the `ocak-hip` tests pass; RDNA3 and gfx1201 have not
+been run, so performance and numerics there are unverified.
+The dot product was a byte loop at first. With `sudot4` a 512-token prompt is read 34-78% faster on the RX 9060 XT
+(MiniCPM5 2B Q6_K_XL 1741 -> 2576 tok/s, Gemma 4 12B Q4_K_M 358 -> 630), decode changes by about 1% either way.
 It is a source substitution and not an `#if` in the prelude on purpose: any change to the shared prelude text, even
 15 comment lines, cost RDNA2 dense decode 1.7% (110.2 -> 108.3 tok/s on Qwen3-4B). Keep RDNA2 source byte-identical.

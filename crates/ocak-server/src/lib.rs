@@ -26,13 +26,17 @@ pub(crate) use routes::*;
 pub(crate) use security::*;
 pub use state::*;
 
+/// Context window when neither `--max-ctx` nor the preset file sets one.
+pub(crate) const DEFAULT_MAX_CTX: usize = 16384;
+
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub models_dirs: Vec<PathBuf>,
     pub presets_path: PathBuf,
     pub sleep_idle_seconds: u64,
     pub backend: BackendKind,
-    pub max_ctx: usize,
+    /// Explicit context window for every model; when None the preset file decides, else `DEFAULT_MAX_CTX`.
+    pub max_ctx: Option<usize>,
     /// Explicit KV page count; when None the server uses `2 * max_ctx / 16` pages.
     pub kv_pages: Option<usize>,
     pub api_key: Option<String>,
@@ -61,7 +65,7 @@ impl Default for ServerConfig {
             presets_path,
             sleep_idle_seconds: 120,
             backend: BackendKind::Vulkan,
-            max_ctx: 16384,
+            max_ctx: None,
             kv_pages: std::env::var("OCAK_KV_PAGES")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())

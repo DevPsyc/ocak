@@ -616,6 +616,26 @@ impl AppState {
         }
     }
 
+    /// The context window to ask for: `--max-ctx`, then the preset's `ctx-size` (`0`: the training context), then the
+    /// default. For a model that is not in the catalog, `id` is empty and only `[*]` applies.
+    pub(crate) fn requested_ctx(&self, id: &str, n_ctx_train: u64) -> usize {
+        if let Some(n) = self.cfg.max_ctx {
+            return n;
+        }
+        let Some(v) = self.presets.ctx_size(id) else {
+            return crate::DEFAULT_MAX_CTX;
+        };
+        match v.parse::<usize>() {
+            Ok(0) if n_ctx_train > 0 => n_ctx_train as usize,
+            Ok(0) => crate::DEFAULT_MAX_CTX,
+            Ok(n) => n,
+            Err(_) => {
+                tracing::warn!(model = id, value = v, "ignoring an invalid ctx-size in the preset file");
+                crate::DEFAULT_MAX_CTX
+            }
+        }
+    }
+
     /// One message per alias that is already the id or an alias of another model. That model keeps the name.
     pub(crate) fn alias_conflicts(&self) -> Vec<String> {
         let mut ignored = std::collections::BTreeMap::<_, (String, Vec<String>)>::new();
@@ -1081,11 +1101,12 @@ impl AppState {
             .ok()
             .and_then(|i| self.vk_devices.iter().find(|d| d.index == i))
             .is_some_and(|d| d.discrete && d.vram_bytes > 0 && d.vram_bytes <= (4u64 << 30));
-        let default_kv_pages = default_kv_pages(self.cfg.max_ctx, low_ram_uma, low_vram_discrete);
+        let max_ctx = self.requested_ctx(&entry.id, entry.n_ctx_train);
+        let default_kv_pages = default_kv_pages(max_ctx, low_ram_uma, low_vram_discrete);
         let kv_pages = self.cfg.kv_pages.unwrap_or(default_kv_pages);
         let opts = EngineOptions {
             backend: self.cfg.backend,
-            max_ctx: self.cfg.max_ctx,
+            max_ctx,
             kv_pages,
         };
         let res = tokio::task::spawn_blocking(move || NativeEngine::load_with_draft(&path, opts, draft))

@@ -54,13 +54,23 @@ impl Presets {
             .map(String::as_str)
     }
 
-    /// The names in a model's `alias` (or `a`), comma-separated as in llama.cpp: its own section first, then `[*]`.
-    pub fn aliases(&self, model: &str) -> BTreeSet<&str> {
-        let own = self.models.get(model);
-        let value = [own, Some(&self.defaults)]
+    /// Like `get` for an option with two names: a model's own section wins over `[*]`, whichever name each uses.
+    fn get_either(&self, model: &str, long: &str, short: &str) -> Option<&str> {
+        [self.models.get(model), Some(&self.defaults)]
             .into_iter()
             .flatten()
-            .find_map(|m| m.get("alias").or_else(|| m.get("a")));
+            .find_map(|m| m.get(long).or_else(|| m.get(short)))
+            .map(String::as_str)
+    }
+
+    /// A model's `ctx-size` (or `c`).
+    pub fn ctx_size(&self, model: &str) -> Option<&str> {
+        self.get_either(model, "ctx-size", "c")
+    }
+
+    /// The names in a model's `alias` (or `a`), comma-separated as in llama.cpp: its own section first, then `[*]`.
+    pub fn aliases(&self, model: &str) -> BTreeSet<&str> {
+        let value = self.get_either(model, "alias", "a");
         let names = value.into_iter().flat_map(|v| v.split(','));
         names.map(str::trim).filter(|a| !a.is_empty()).collect()
     }
@@ -109,6 +119,14 @@ mod tests {
         assert_eq!(names("y"), ["short"]);
         assert!(names("z").is_empty(), "an empty alias overrides the one in [*]");
         assert_eq!(names("absent"), ["all"]);
+    }
+    #[test]
+    fn ctx_size_has_two_names() {
+        let p = Presets::parse("[*]\nctx-size = 8192\n[x]\nc = 4096\n[y]\nctx-size = 65536\nc = 1\n[z]\ntemp = 1\n");
+        assert_eq!(p.ctx_size("x"), Some("4096"), "the model's own section wins over [*]");
+        assert_eq!(p.ctx_size("y"), Some("65536"));
+        assert_eq!(p.ctx_size("z"), Some("8192"));
+        assert_eq!(Presets::default().ctx_size("x"), None);
     }
     #[test]
     fn parses_real_preset() {

@@ -1012,6 +1012,34 @@ fn tiny_gguf(path: &std::path::Path) {
     tiny_gguf_arch(path, "llama");
 }
 
+#[test]
+fn preset_ctx_size_per_model() {
+    let dir = std::env::temp_dir().join(format!("ocak-preset-ctx-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let presets_path = dir.join("custom.ini");
+    let ctx = |ini: &str, max_ctx: Option<usize>, id: &str, n_ctx_train: u64| {
+        std::fs::write(&presets_path, ini).unwrap();
+        let state = AppState::new(ServerConfig {
+            models_dirs: vec![dir.clone()],
+            presets_path: presets_path.clone(),
+            max_ctx,
+            ..Default::default()
+        });
+        state.requested_ctx(id, n_ctx_train)
+    };
+    let ini = "[*]\nc = 8192\n[big]\nctx-size = 65536\n[full]\nc = 0\n[bad]\nc = 64k\n";
+    assert_eq!(ctx(ini, None, "big", 131072), 65536);
+    assert_eq!(ctx(ini, None, "other", 131072), 8192);
+    assert_eq!(ctx(ini, None, "", 0), 8192, "a model that is not here yet");
+    assert_eq!(ctx(ini, None, "full", 131072), 131072, "0 is the training context");
+    assert_eq!(ctx(ini, None, "full", 0), crate::DEFAULT_MAX_CTX);
+    assert_eq!(ctx(ini, None, "bad", 131072), crate::DEFAULT_MAX_CTX);
+    assert_eq!(ctx("", None, "big", 131072), crate::DEFAULT_MAX_CTX);
+    assert_eq!(ctx(ini, Some(4096), "big", 131072), 4096, "--max-ctx wins over the file");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn preset_alias_names_a_model() {
     let dir = std::env::temp_dir().join(format!("ocak-preset-alias-{}", std::process::id()));
@@ -1115,7 +1143,7 @@ async fn document_estimate_counts_without_loading_the_model() {
     tiny_gguf(&dir.join("tiny.gguf")); // no vocabulary: the estimate falls back to chars / 4
     let cfg = ServerConfig {
         models_dirs: vec![dir.clone()],
-        max_ctx: 4096,
+        max_ctx: Some(4096),
         ..Default::default()
     };
     let app = build_router(AppState::new(cfg));

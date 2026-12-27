@@ -196,7 +196,8 @@ with `400 invalid_request_error`.
 Any other value, or a named choice without a name, is rejected with the same error.
 
 Forcing works by pre-filling the start of the reply, so it applies when the reply begins with the
-answer; when the template opens a reasoning block first, a "must call" instruction is used
+answer; when the template opens a reasoning block first, or the model's call format has no
+pre-fill (Gemma 4, gpt-oss, LFM2 and others), a "must call" instruction is used
 instead. Templates that open `<think>` only on request (Qwen3.5 family) are rendered in
 non-thinking mode for a forced call so the pre-fill applies, and a forced reply ends after its
 first call (`</tool_call>`), which keeps thinking models from continuing into an answer. The

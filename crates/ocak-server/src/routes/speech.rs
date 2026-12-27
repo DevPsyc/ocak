@@ -5,7 +5,7 @@ use axum::extract::State;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use ocak_engine::audio::tts::{list_voices, pcm16, wav_header, TtsEngine};
+use ocak_engine::audio::tts::{list_voices, pcm16, wav_header, Mp3, TtsEngine};
 use ocak_gguf::catalog::CatalogEntry;
 use serde_json::json;
 use std::convert::Infallible;
@@ -27,9 +27,16 @@ pub(crate) struct SpeechRequest {
     voice: Option<serde_json::Value>,
     speed: Option<f32>,
     response_format: Option<String>,
-    /// Send a WAV file while it is being made (PCM always is).
+    /// Send a WAV file while it is being made (PCM and MP3 always are).
     stream: Option<bool>,
     stream_format: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Format {
+    Pcm,
+    Wav,
+    Mp3,
 }
 
 const NO_MODEL: &str = "no text-to-speech model in the models directories; Ocak speaks with Kokoro (ggml-org/Kokoro-82M-GGUF)";
@@ -81,11 +88,12 @@ pub(crate) async fn audio_speech(State(st): State<Arc<AppState>>, Json(req): Jso
     if req.stream_format.as_deref().is_some_and(|f| f != "audio") {
         return bad("`stream_format` can only be `audio`".into());
     }
-    let pcm = match req.response_format.as_deref().unwrap_or("wav") {
-        "pcm" => true,
-        // Many programs ask for MP3 without a choice. They play WAV too, and the content type says what it is.
-        "wav" | "mp3" | "opus" | "aac" | "flac" => false,
-        other => return bad(format!("response_format `{other}` is not known; Ocak sends wav or pcm")),
+    let format = match req.response_format.as_deref().unwrap_or("wav") {
+        "pcm" => Format::Pcm,
+        "mp3" => Format::Mp3,
+        // Players take WAV too, and the content type says what it is.
+        "wav" | "opus" | "aac" | "flac" => Format::Wav,
+        other => return bad(format!("response_format `{other}` is not known; Ocak sends wav, mp3 or pcm")),
     };
     // A name, or OpenAI's `{"id": name}`.
     let voice = match &req.voice {
@@ -95,7 +103,7 @@ pub(crate) async fn audio_speech(State(st): State<Arc<AppState>>, Json(req): Jso
             None => return bad("`voice` is not a name".into()),
         },
     };
-    let stream = pcm || req.stream == Some(true) || req.stream_format.is_some();
+    let stream = format != Format::Wav || req.stream == Some(true) || req.stream_format.is_some();
 
     // The first message says whether it works: errors become a proper reply. When the client leaves, `rx` goes away
     // and the work stops after the current part.
@@ -129,10 +137,10 @@ pub(crate) async fn audio_speech(State(st): State<Arc<AppState>>, Json(req): Jso
         Some(Err((code, e))) => return oai_error(code, e),
         None => return bad("there is nothing to speak in `input`".into()),
     };
-    let kind = if pcm {
-        format!("audio/pcm;rate={};channels=1", TtsEngine::SAMPLE_RATE)
-    } else {
-        "audio/wav".to_string()
+    let kind = match format {
+        Format::Pcm => format!("audio/pcm;rate={};channels=1", TtsEngine::SAMPLE_RATE),
+        Format::Wav => "audio/wav".to_string(),
+        Format::Mp3 => "audio/mpeg".to_string(),
     };
     if !stream {
         while let Some(part) = rx.recv().await {
@@ -143,17 +151,34 @@ pub(crate) async fn audio_speech(State(st): State<Arc<AppState>>, Json(req): Jso
         }
         return ([(header::CONTENT_TYPE, kind)], ocak_engine::audio::tts::wav(&first)).into_response();
     }
-    let mut start = if pcm { Vec::new() } else { wav_header(None).to_vec() };
-    start.extend(pcm16(&first));
+    let mut mp3 = (format == Format::Mp3).then(Mp3::stream);
+    let mut bytes = move |part: Option<Vec<f32>>| match (&mut mp3, part) {
+        (Some(m), Some(p)) => m.push(&p),
+        (m, None) => m.take().map(Mp3::finish).unwrap_or_default(),
+        (None, Some(p)) => pcm16(&p),
+    };
+    let mut start = if format == Format::Wav {
+        wav_header(None).to_vec()
+    } else {
+        Vec::new()
+    };
+    start.extend(bytes(Some(first)));
     let (out, body) = mpsc::channel::<Result<Bytes, Infallible>>(4);
     tokio::spawn(async move {
-        let mut next = Some(start);
-        while let Some(b) = next {
-            if out.send(Ok(b.into())).await.is_err() {
-                break;
+        let mut next = start;
+        loop {
+            if !next.is_empty() && out.send(Ok(next.into())).await.is_err() {
+                return;
             }
             // An error in the middle can only end the sound; the log has it.
-            next = rx.recv().await.and_then(Result::ok).map(|p| pcm16(&p));
+            match rx.recv().await {
+                Some(Ok(p)) => next = bytes(Some(p)),
+                _ => break,
+            }
+        }
+        let end = bytes(None);
+        if !end.is_empty() {
+            let _ = out.send(Ok(end.into())).await;
         }
     });
     ([(header::CONTENT_TYPE, kind)], Body::from_stream(ReceiverStream::new(body))).into_response()

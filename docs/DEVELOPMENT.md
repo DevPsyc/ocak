@@ -247,7 +247,8 @@ Decided against, or not possible here, with the reason:
   its dictionaries; `ocak_tok::tts` has llama.cpp's three functions for that. Checked against llama.cpp fd36a77: the same phonemes on
   5302 of 5308 lines of documentation text (the other 6 all have the unknown word "KleidiAI"), the same number of samples,
   and waveforms that differ less than those of llama.cpp with and without its random noise. Qwen3-ASR writes the same words for both.
-  Not done: text in other languages, MP3, a GPU version.
+  MP3 is `chelys-mp3` (MIT, no `unsafe`): at 96 kbit/s closer to the original than LAME (SNR 34 against 22 dB), 80x real time.
+  Not done: text in other languages, a GPU version.
 - **Text encoders (`bert`, `nomic-bert`)**: `text_encoder.rs` on the matrix products of `audio/conv.rs`, and the WordPiece and
   unigram tokenizers in `ocak_tok::encoder_vocab`. Checked against llama.cpp fd36a77: cosine 1.0000 on F16 files, 0.999 on Q8_0
   (llama.cpp also rounds the activations there). WordPiece gives the same tokens as Hugging Face's `tokenizers` on 455 KB

@@ -294,6 +294,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "chelys-core"
+version = "0.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23c3bb9797b0e0134a081f6155fbac3d36ce11ebcada9e153f65a74a2a4c0d35"
+
+[[package]]
+name = "chelys-mp3"
+version = "0.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0293eccca9ef6050af1e5d10140d9ac5152b9be0445e6c6a9c2400b7f0dd1043"
+dependencies = [
+ "chelys-core",
+]
+
+[[package]]
 name = "cipher"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1253,6 +1268,7 @@ name = "ocak-engine"
 version = "0.20.0"
 dependencies = [
  "bytemuck",
+ "chelys-mp3",
  "half",
  "libc",
  "ocak-cpu",

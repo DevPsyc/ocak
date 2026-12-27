@@ -167,7 +167,7 @@ enum Cmd {
         #[arg(long, default_value = "The capital of France is")]
         prompt: String,
     },
-    /// Speak a text with Kokoro: writes a WAV file
+    /// Speak a text with Kokoro: writes a WAV or MP3 file
     Tts {
         /// The text
         #[arg(value_name = "TEXT", required_unless_present_any = ["file", "voices"])]
@@ -187,6 +187,7 @@ enum Cmd {
         /// Speed of the speech, 0.25 to 4
         #[arg(long, default_value_t = 1.0)]
         speed: f32,
+        /// The file to write: MP3 when the name ends in .mp3, else WAV
         #[arg(long, short, default_value = "speech.wav")]
         out: PathBuf,
         /// The text already is phonemes, in Kokoro's symbols
@@ -967,7 +968,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             phonemes,
             voices,
         } => {
-            use ocak_engine::audio::tts::{wav, TtsEngine};
+            use ocak_engine::audio::tts::{wav, Mp3, TtsEngine};
             let model = match model {
                 Some(m) => m,
                 None => ocak_gguf::catalog::scan(&[default_models_dir()])
@@ -1012,7 +1013,9 @@ async fn async_main(cli: Cli) -> Result<()> {
             }
             let took = t1.elapsed().as_secs_f64();
             anyhow::ensure!(!samples.is_empty(), "there is nothing to speak in the text");
-            std::fs::write(&out, wav(&samples)).with_context(|| format!("cannot write {}", out.display()))?;
+            let mp3 = out.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp3"));
+            let bytes = if mp3 { Mp3::file(&samples) } else { wav(&samples) };
+            std::fs::write(&out, bytes).with_context(|| format!("cannot write {}", out.display()))?;
             let secs = samples.len() as f64 / TtsEngine::SAMPLE_RATE as f64;
             eprintln!(
                 "{}: {secs:.1} s of speech in {took:.2} s ({:.1}x real time, first sound after {:.2} s, {voice}, loaded in {load:.1} s)",

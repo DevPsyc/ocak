@@ -206,9 +206,74 @@ pub fn wav(samples: &[f32]) -> Vec<u8> {
     out
 }
 
+/// MP3, 96 kbit/s mono: hard to tell from the WAV for speech, a quarter of its size.
+pub struct Mp3(chelys_mp3::Encoder);
+
+impl Mp3 {
+    fn encoder(tag: bool) -> chelys_mp3::Encoder {
+        let config = chelys_mp3::Config::new(SAMPLE_RATE, chelys_mp3::ChannelMode::Mono, chelys_mp3::Rate::Constant { kbps: 96 });
+        chelys_mp3::Encoder::new(config.info_tag(tag)).expect("24 kHz mono at 96 kbit/s is a valid MP3")
+    }
+
+    /// An MP3 that is sent while it is made.
+    pub fn stream() -> Self {
+        Self(Self::encoder(false))
+    }
+
+    /// The bytes that are ready after these samples; the encoder holds some back.
+    pub fn push(&mut self, samples: &[f32]) -> Vec<u8> {
+        let clean: Vec<f32> = samples
+            .iter()
+            .map(|v| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 })
+            .collect();
+        let mut out = Vec::new();
+        self.0.encode_interleaved(&clean, &mut out).expect("the samples are finite");
+        out
+    }
+
+    pub fn finish(self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.0.finish(&mut out);
+        out
+    }
+
+    /// A whole file, with the tag that gives players its exact length.
+    pub fn file(samples: &[f32]) -> Vec<u8> {
+        let mut mp3 = Self(Self::encoder(true));
+        let mut out = mp3.push(samples);
+        if let Some(tag) = mp3.0.finish(&mut out).info_tag {
+            out[..tag.len()].copy_from_slice(&tag);
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mp3_decodes_to_the_same_sound() {
+        let tone: Vec<f32> = (0..SAMPLE_RATE).map(|i| (i as f32 * 0.115).sin() * 0.5).collect();
+        let mut mp3 = Mp3::stream();
+        let mut streamed: Vec<u8> = tone.chunks(1000).flat_map(|c| mp3.push(c)).collect();
+        streamed.extend(mp3.finish());
+        for (what, file) in [("stream", streamed), ("file", Mp3::file(&tone))] {
+            // The tone at 440 Hz, read back at 16 kHz.
+            let pcm = crate::audio::decode::decode_audio_mono_16k(&file).unwrap();
+            assert!((15_900..18_000).contains(&pcm.len()), "{what}: {} samples", pcm.len());
+            let mid = &pcm[4000..12_000];
+            let loud = (mid.iter().map(|v| v * v).sum::<f32>() / mid.len() as f32).sqrt();
+            let turns = mid.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+            assert!(
+                (loud - 0.3535).abs() < 0.01 && (218..=222).contains(&turns),
+                "{what}: {loud} {turns}"
+            );
+        }
+        let mut odd = Mp3::stream();
+        odd.push(&[f32::NAN, f32::INFINITY, 1e9, 0.0]);
+        assert!(!odd.finish().is_empty() && !Mp3::file(&[]).is_empty());
+    }
 
     #[test]
     fn texts_are_cut_after_sentences() {

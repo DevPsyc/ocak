@@ -969,6 +969,27 @@ pub(crate) struct EmbReq {
     pub(crate) input: Value,
 }
 
+/// The texts of an embeddings request: `input` is one string or an array of them.
+fn embedding_inputs(input: Value) -> Result<Vec<String>, String> {
+    const MAX_EMBED_INPUTS: usize = 256;
+    const INVALID: &str = "input must be a non-empty string or a non-empty array of them";
+    let items = match input {
+        Value::Array(a) => a,
+        v => vec![v],
+    };
+    if items.is_empty() {
+        return Err(INVALID.into());
+    }
+    if items.len() > MAX_EMBED_INPUTS {
+        return Err(format!("at most {MAX_EMBED_INPUTS} inputs per embeddings request"));
+    }
+    let text = |v| match v {
+        Value::String(s) if !s.is_empty() => Ok(s),
+        _ => Err(INVALID.to_string()),
+    };
+    items.into_iter().map(text).collect()
+}
+
 pub(crate) async fn embeddings(State(st): State<Arc<AppState>>, Json(req): Json<EmbReq>) -> Response {
     st.requests_total.fetch_add(1, Ordering::Relaxed);
     let Some(entry) = st.find_model(&req.model) else {
@@ -980,20 +1001,12 @@ pub(crate) async fn embeddings(State(st): State<Arc<AppState>>, Json(req): Json<
             "this endpoint needs the native engine; the model is served by a llama-server bridge",
         );
     }
+    let inputs = match embedding_inputs(req.input) {
+        Ok(inputs) => inputs,
+        Err(e) => return oai_error(StatusCode::BAD_REQUEST, e),
+    };
     if let Err(e) = st.ensure_native(&entry).await {
         return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e);
-    }
-    let inputs: Vec<String> = match req.input {
-        Value::String(s) => vec![s],
-        Value::Array(a) => a.into_iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect(),
-        _ => Vec::new(),
-    };
-    const MAX_EMBED_INPUTS: usize = 256;
-    if inputs.len() > MAX_EMBED_INPUTS {
-        return oai_error(
-            StatusCode::BAD_REQUEST,
-            format!("at most {MAX_EMBED_INPUTS} inputs per embeddings request"),
-        );
     }
     let st_c = Arc::clone(&st);
     let model_id = entry.id.clone();

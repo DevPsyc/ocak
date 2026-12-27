@@ -1130,6 +1130,35 @@ async fn named_tool_choice_must_reference_a_declared_tool() {
 }
 
 #[tokio::test]
+async fn malformed_tool_choice_is_rejected() {
+    let dir = std::env::temp_dir().join(format!("ocak-bad-tool-choice-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf(&dir.join("tiny.gguf"));
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    }));
+
+    for path in ["/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens"] {
+        for choice in [json!("bogus"), json!({"type": "tool"})] {
+            let req = json!({
+                "model": "tiny",
+                "max_tokens": 1,
+                "messages": [{"role": "user", "content": "hi"}],
+                "tool_choice": choice
+            });
+            let (st, body) = call(&app, "POST", path, Some(req)).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{path} {choice}: {body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["error"]["type"], "invalid_request_error");
+            assert!(v["error"]["message"].as_str().unwrap().contains("tool_choice"), "{body}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn attachments_round_trip_by_content_hash() {
     let dir = std::env::temp_dir().join(format!("ocak-att-http-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

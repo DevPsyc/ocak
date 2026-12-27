@@ -47,7 +47,7 @@ fn invalid_request(message: impl std::fmt::Display) -> Response {
 }
 
 fn prepare_tools(req: &AnthropicReq) -> Result<(tools::ToolChoice, Vec<tools::ToolDef>), String> {
-    let choice = tools::ToolChoice::parse(req.tool_choice.as_ref());
+    let choice = tools::ToolChoice::parse(req.tool_choice.as_ref())?;
     let all_tools = tools::extract_anthropic_tools(&req.tools);
     choice.validate(&all_tools)?;
     let tool_defs = choice.filter(all_tools);

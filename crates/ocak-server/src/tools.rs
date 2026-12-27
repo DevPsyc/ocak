@@ -214,25 +214,22 @@ pub enum ToolChoice {
 impl ToolChoice {
     /// OpenAI: "auto" | "none" | "required" | {"type": "function", "function": {"name": ..}}.
     /// Anthropic: {"type": "auto" | "any" | "none" | "tool", "name": ..}.
-    pub fn parse(v: Option<&Value>) -> Self {
-        let Some(v) = v else { return Self::Auto };
-        if let Some(s) = v.as_str() {
-            return match s {
-                "none" => Self::None,
-                "required" | "any" => Self::Required,
-                _ => Self::Auto,
-            };
-        }
+    /// Anything else is an error: read as `auto`, it would silently drop what the client asked for.
+    pub fn parse(v: Option<&Value>) -> Result<Self, String> {
+        let Some(v) = v else { return Ok(Self::Auto) };
+        let kind = v.as_str().or_else(|| v.get("type")?.as_str());
         let name = v
             .get("function")
             .and_then(|f| f.get("name"))
             .or_else(|| v.get("name"))
             .and_then(|n| n.as_str());
-        match (v.get("type").and_then(|t| t.as_str()), name) {
-            (Some("none"), _) => Self::None,
-            (Some("any") | Some("required"), _) => Self::Required,
-            (Some("function") | Some("tool"), Some(n)) => Self::Named(n.to_string()),
-            _ => Self::Auto,
+        match (kind, name) {
+            (Some("auto"), _) => Ok(Self::Auto),
+            (Some("none"), _) => Ok(Self::None),
+            (Some("any") | Some("required"), _) => Ok(Self::Required),
+            (Some("function") | Some("tool"), Some(n)) => Ok(Self::Named(n.to_string())),
+            (Some("function") | Some("tool"), None) => Err("tool_choice needs the name of a tool".into()),
+            _ => Err(format!("unsupported tool_choice: {v}")),
         }
     }
 
@@ -2103,18 +2100,30 @@ mod tests {
 
     #[test]
     fn tool_choice_parsing_and_filtering() {
-        assert_eq!(ToolChoice::parse(Some(&json!("none"))), ToolChoice::None);
-        assert_eq!(ToolChoice::parse(Some(&json!("required"))), ToolChoice::Required);
-        assert_eq!(ToolChoice::parse(Some(&json!({"type": "any"}))), ToolChoice::Required);
+        assert_eq!(ToolChoice::parse(Some(&json!("none"))), Ok(ToolChoice::None));
+        assert_eq!(ToolChoice::parse(Some(&json!("required"))), Ok(ToolChoice::Required));
+        assert_eq!(ToolChoice::parse(Some(&json!({"type": "any"}))), Ok(ToolChoice::Required));
         assert_eq!(
             ToolChoice::parse(Some(&json!({"type": "function", "function": {"name": "f"}}))),
-            ToolChoice::Named("f".into())
+            Ok(ToolChoice::Named("f".into()))
         );
         assert_eq!(
             ToolChoice::parse(Some(&json!({"type": "tool", "name": "g"}))),
-            ToolChoice::Named("g".into())
+            Ok(ToolChoice::Named("g".into()))
         );
-        assert_eq!(ToolChoice::parse(None), ToolChoice::Auto);
+        for auto in [None, Some(json!("auto")), Some(json!({"type": "auto"}))] {
+            assert_eq!(ToolChoice::parse(auto.as_ref()), Ok(ToolChoice::Auto));
+        }
+        for bad in [
+            json!("bogus"),
+            json!(1),
+            json!({}),
+            json!({"type": "made_up"}),
+            json!({"type": "tool"}),
+            json!({"type": "function", "function": {}}),
+        ] {
+            assert!(ToolChoice::parse(Some(&bad)).is_err(), "{bad}");
+        }
         let tools = extract_openai_tools(&[
             json!({"type": "function", "function": {"name": "f"}}),
             json!({"type": "function", "function": {"name": "g"}}),

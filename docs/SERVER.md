@@ -192,6 +192,8 @@ generated; tool calls follow when the model emits them. `tool_choice`:
 the arguments. The name must match one of the declared `tools`; otherwise the request is rejected
 with `400 invalid_request_error`.
 
+Any other value, or a named choice without a name, is rejected with the same error.
+
 Forcing works by pre-filling the start of the reply, so it applies when the reply begins with the
 answer; when the template opens a reasoning block first, a "must call" instruction is used
 instead. Templates that open `<think>` only on request (Qwen3.5 family) are rendered in

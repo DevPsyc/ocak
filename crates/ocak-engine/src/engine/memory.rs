@@ -64,10 +64,11 @@ pub(crate) fn plan_memory(
     req_ctx: usize,
     kv_pages: usize,
     free_vram: Option<u64>,
+    vram_info: Option<(u64, bool)>,
     log: bool,
 ) -> Result<MemPlan, EngineError> {
     let n0 = choose_n_cpu_moe(g, &cfg.arch, backend, free_vram, log);
-    let plan = |n: usize, log: bool| plan_memory_with(g, cfg, backend, req_ctx, kv_pages, free_vram, n, log);
+    let plan = |n: usize, log: bool| plan_memory_with(g, cfg, backend, req_ctx, kv_pages, free_vram, vram_info, n, log);
     let base = plan(n0, false)?;
     let want = req_ctx.min(cfg.n_ctx_train.max(2048));
     let pinned = std::env::var_os("OCAK_N_CPU_MOE").is_some();
@@ -102,6 +103,7 @@ fn plan_memory_with(
     req_ctx: usize,
     kv_pages: usize,
     free_vram: Option<u64>,
+    vram_info: Option<(u64, bool)>,
     n_cpu_moe: usize,
     log: bool,
 ) -> Result<MemPlan, EngineError> {
@@ -222,7 +224,7 @@ fn plan_memory_with(
         let (global, swa) = kv_page_bytes_split(cfg, kv_q8, kv_pair_words, &plan.layer_swa);
         // Room for the rings once the requested context has its pages, and (dense Vulkan models, see
         // `VkExec`'s placement) without pushing layers to host memory.
-        if let (Some(free), Some(budget)) = (free_vram, vram_kv_budget(free_vram, weight_bytes)) {
+        if let (Some(free), Some(budget)) = (free_vram, vram_kv_budget(free_vram, weight_bytes, vram_info)) {
             let pages = (max_ctx.div_ceil(PAGE_TOKENS) as u64 + 16) * global;
             let mut room = budget.saturating_sub(pages);
             if matches!(backend, BackendKind::Vulkan) && cfg.moe.is_none() {
@@ -274,7 +276,7 @@ fn plan_memory_with(
         let budget = if host_budget {
             host_kv_budget()
         } else {
-            vram_kv_budget(free_vram, weight_bytes)
+            vram_kv_budget(free_vram, weight_bytes, vram_info)
         };
         if let Some(budget) = budget {
             let budget = budget.saturating_sub(budget_offset);
@@ -649,24 +651,26 @@ fn cap_kv_pages_for_vulkan_fixed(n_pages: usize, max_ctx: usize, page_bytes: u64
     (n_pages.min(cap).max(min_pages(max_ctx)), max_ctx)
 }
 
-/// Headroom left free when sizing the KV cache: 512 MiB on AMD APUs, 256 MiB on <=2.5 GiB discrete GPUs, 384 MiB on
-/// <=4 GiB discrete GPUs, and 768 MiB on larger GPUs.
-pub(crate) fn kv_budget_margin(free: u64, apu: bool) -> u64 {
+/// Headroom left free when sizing the KV cache: 512 MiB on AMD APUs, 256 MiB / 384 MiB on <=4 GiB discrete cards
+/// (by free VRAM, matching the smaller Vulkan scratch buffers), and 768 MiB on larger or integrated GPUs.
+pub(crate) fn kv_budget_margin(free: u64, total_vram: Option<u64>, discrete: bool, apu: bool) -> u64 {
     if apu {
         512 << 20
-    } else if free > 0 && free <= (2560 << 20) {
-        256 << 20
-    } else if free > 0 && free <= (4 << 30) {
-        384 << 20
+    } else if discrete && total_vram.is_some_and(|t| t > 0 && t <= (4u64 << 30)) {
+        if free > 0 && free <= (2560 << 20) {
+            256 << 20
+        } else {
+            384 << 20
+        }
     } else {
         768 << 20
     }
 }
 
-/// Whether the selected Vulkan device is an integrated GPU (cached per GPU preference so planning loops do not
-/// repeatedly create and destroy Vulkan instances).
-fn selected_gpu_shared() -> bool {
-    type Cached = Option<(Option<String>, bool)>;
+/// Total device-local VRAM and whether the selected Vulkan device is discrete (cached per GPU preference so planning
+/// loops do not repeatedly create and destroy Vulkan instances).
+pub(crate) fn selected_gpu_info() -> Option<(u64, bool)> {
+    type Cached = Option<(Option<String>, Option<(u64, bool)>)>;
     static LAST: std::sync::Mutex<Cached> = std::sync::Mutex::new(None);
     let want = crate::preferred_gpu();
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -677,19 +681,19 @@ fn selected_gpu_shared() -> bool {
     let r = crate::resolve_gpu_index(&devs, want.as_deref())
         .ok()
         .and_then(|i| devs.iter().find(|d| d.index == i))
-        .is_some_and(|d| !d.discrete);
+        .map(|d| (d.vram_bytes, d.discrete));
     *last = Some((want, r));
     r
 }
 
 /// KV budget: the free GPU memory at load (`placement_free_vram`) less the weights and a margin.
-fn vram_kv_budget(free: Option<u64>, weight_bytes: u64) -> Option<u64> {
+fn vram_kv_budget(free: Option<u64>, weight_bytes: u64, vram_info: Option<(u64, bool)>) -> Option<u64> {
     let free = free?;
     let apu = ocak_sysfs::amdgpu::discover_amd_gpu().is_some_and(|d| d.telemetry().is_apu());
-    let margin = if selected_gpu_shared() && !apu {
-        768 << 20
-    } else {
-        kv_budget_margin(free, apu)
+    let (total_vram, discrete) = match vram_info {
+        Some((t, d)) => (Some(t), d),
+        None => (None, false),
     };
+    let margin = kv_budget_margin(free, total_vram, discrete, apu);
     Some(free.saturating_sub(weight_bytes).saturating_sub(margin))
 }

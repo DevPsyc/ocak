@@ -436,6 +436,7 @@ impl NativeEngine {
             opts.max_ctx,
             opts.kv_pages,
             placement_free_vram(opts.backend),
+            memory::selected_gpu_info(),
             true,
         )?;
         let vram_bytes = g.file_len() + kv_bytes + 32 * 1024 * 1024;

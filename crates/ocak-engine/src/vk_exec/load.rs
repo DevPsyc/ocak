@@ -407,14 +407,13 @@ impl VkExec {
             cfg.n_layer
         } else {
             let need = crate::fit::DenseLayout::new(&g, &cfg, swa_plan.as_ref(), n_pages);
-            let free_hint = crate::gpu_mem::free_vram(&ctx);
-            let discrete_reserve = need.reserve(free_hint);
+            let discrete_reserve = need.reserve(Some(ctx.vram_bytes()), !ctx.is_integrated());
             // On an APU / integrated GPU, weights and KV share system RAM: reserve the KV cache + 512 MiB (at least
             // 768 MiB) so weights do not crowd out the KV cache or the desktop compositor.
             let uma_reserve = if std::env::var("OCAK_VRAM_RESERVE_MB").is_ok_and(|v| v.parse::<u64>().is_ok()) {
                 discrete_reserve
             } else {
-                need.reserve(None).max(768u64 << 20)
+                need.reserve(None, false).max(768u64 << 20)
             };
             let (free, reserve) = match crate::gpu_mem::amd_telemetry(&ctx) {
                 // On an APU, RADV splits unified memory into a DEVICE_LOCAL heap (ctx.vram_bytes()) and a smaller

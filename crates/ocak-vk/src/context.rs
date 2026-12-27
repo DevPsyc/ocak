@@ -45,6 +45,7 @@ pub struct VkContext {
     pub(crate) device_name: String,
     pub(crate) subgroup_size: u32,
     pub(crate) vram_bytes: u64,
+    pub(crate) discrete: bool,
     pub(crate) use_tn16: bool,
     /// Prefill matmuls on the matrix units (`coopmat::pick`): `false` unless asked for on RDNA4.
     pub(crate) coopmat: bool,
@@ -56,15 +57,19 @@ pub struct VkContext {
     pub(crate) qmmt_min: u32,
     /// AMD RDNA3 or later (`select::is_rdna3_plus`).
     pub(crate) rdna3_plus: bool,
+    /// Whether the device supports `shaderFloat16` (required only for the fp16 tiled matmul / flash prefill kernels).
+    pub(crate) has_fp16: bool,
     pub(crate) pipelines: Pipelines,
     pub(crate) iq_buf: vk::Buffer,
     pub(crate) iq_mem: vk::DeviceMemory,
     /// Device-local scratch for split-K attention partials (bump-allocated per recording).
     pub(crate) attn_scratch: vk::Buffer,
-    /// Size of `attn_scratch` (differs between `new` and `new_light`).
+    /// Size of `attn_scratch` (differs between `new`, `new_light`, and low-VRAM GPUs).
     pub(crate) attn_scratch_bytes: u64,
     pub(crate) attn_scratch_mem: vk::DeviceMemory,
     pub(crate) q8_scratch: vk::Buffer,
+    /// Size of `q8_scratch` (smaller on <=4 GiB GPUs).
+    pub(crate) q8_scratch_bytes: u64,
     pub(crate) q8_scratch_mem: vk::DeviceMemory,
     pub(crate) exec: Mutex<ExecState>,
     /// Set while `upload_async` copies may be in flight, so `Buffer::drop` knows to wait for
@@ -485,10 +490,10 @@ unsafe fn enumerate_eligible_devices(instance: &ash::Instance) -> Result<(Vec<El
         let mut avail12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut avail2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut avail12);
         instance.get_physical_device_features2(pd, &mut avail2);
-        if avail12.storage_buffer8_bit_access == 0 || avail12.shader_int8 == 0 || avail12.shader_float16 == 0 {
+        if avail12.storage_buffer8_bit_access == 0 || avail12.shader_int8 == 0 {
             rejected.push(format!(
-                "{dev_name}: missing features storageBuffer8BitAccess={} shaderInt8={} shaderFloat16={}",
-                avail12.storage_buffer8_bit_access, avail12.shader_int8, avail12.shader_float16
+                "{dev_name}: missing features storageBuffer8BitAccess={} shaderInt8={}",
+                avail12.storage_buffer8_bit_access, avail12.shader_int8
             ));
             continue;
         }
@@ -570,7 +575,6 @@ impl VkContext {
     }
 
     fn create(light: bool) -> Result<Arc<Self>, VkError> {
-        let attn_scratch_bytes = if light { 8 << 20 } else { ATTN_SCRATCH_BYTES };
         unsafe {
             let entry = Entry::load().map_err(|e| VkError::Load(e.to_string()))?;
             let app_name = CString::new("ocak").unwrap();
@@ -630,14 +634,11 @@ impl VkContext {
             let use_mmq_prefill = crate::select::use_mmq_prefill(vendor_id, !chosen.info.discrete, int8_dot);
             let row_tiles = crate::select::row_tiles(vendor_id, int8_dot);
             let qmmt_min = crate::select::qmmt_min_batch(vendor_id, !chosen.info.discrete);
-            // Integrated GPUs stage from system RAM into system RAM: 16 MiB saves 48 MiB of pinned RAM.
-            let staging_size = if light {
-                8 << 20
-            } else if !chosen.info.discrete {
-                16 << 20
-            } else {
-                STAGING_SIZE
-            };
+            // Scale down scratch and staging buffers on low-VRAM (<=4 GiB) discrete GPUs and integrated GPUs.
+            let discrete = chosen.info.discrete;
+            let attn_scratch_bytes = crate::select::attn_scratch_bytes(vram_bytes, discrete, light);
+            let q8_scratch_bytes = crate::select::q8_scratch_bytes(vram_bytes, discrete);
+            let staging_size = crate::select::staging_size(vram_bytes, discrete, light);
             let mem_props = instance.get_physical_device_memory_properties(phys);
 
             let exts = instance.enumerate_device_extension_properties(phys)?;
@@ -652,8 +653,14 @@ impl VkContext {
             } else {
                 false
             };
-            let coopmat = crate::coopmat::pick(&entry, &instance, phys, &exts, radv, &device_name);
-            let coopmat_attn = crate::coopmat_attn::pick(&entry, &instance, phys, coopmat);
+            let has_fp16 = {
+                let mut avail12 = vk::PhysicalDeviceVulkan12Features::default();
+                let mut avail2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut avail12);
+                instance.get_physical_device_features2(phys, &mut avail2);
+                avail12.shader_float16 != 0
+            };
+            let coopmat = has_fp16 && crate::coopmat::pick(&entry, &instance, phys, &exts, radv, &device_name);
+            let coopmat_attn = has_fp16 && crate::coopmat_attn::pick(&entry, &instance, phys, coopmat);
             let mut dev_exts: Vec<*const std::ffi::c_char> = Vec::new();
             if coopmat {
                 dev_exts.push(ash::khr::cooperative_matrix::NAME.as_ptr());
@@ -663,7 +670,8 @@ impl VkContext {
             }
             // VK_VALVE_shader_mixed_float_dot_product: fp16 x fp16 dot with fp32 accumulate
             // (v_dot2_f32_f16 on RDNA), used by the prefill attention kernels when present.
-            let has_mixed_dot = exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == MIXED_DOT_EXT)
+            let has_mixed_dot = has_fp16
+                && exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == MIXED_DOT_EXT)
                 && std::env::var("OCAK_NO_FDOT2").is_err()
                 && {
                     let mut q = MixedDotFeatures::default();
@@ -763,7 +771,7 @@ impl VkContext {
             let mut feat12 = vk::PhysicalDeviceVulkan12Features::default()
                 .storage_buffer8_bit_access(true)
                 .shader_int8(true)
-                .shader_float16(true)
+                .shader_float16(has_fp16)
                 .vulkan_memory_model(coopmat)
                 // With the memory model on, the atomics and barriers of the other shaders need this too.
                 .vulkan_memory_model_device_scope(coopmat)
@@ -837,6 +845,7 @@ impl VkContext {
                 row_tiles || cfg!(test),
                 coopmat,
                 coopmat_attn,
+                has_fp16,
                 cache,
             );
             if cache != vk::PipelineCache::null() {
@@ -944,7 +953,7 @@ impl VkContext {
             let (q8_scratch, q8_scratch_mem) = alloc_raw_buffer(
                 &device,
                 &mem_props,
-                Q8_SCRATCH_BYTES,
+                q8_scratch_bytes,
                 vk::BufferUsageFlags::STORAGE_BUFFER,
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
                 &[],
@@ -971,12 +980,14 @@ impl VkContext {
                 device_name,
                 subgroup_size,
                 vram_bytes,
+                discrete,
                 use_tn16,
                 coopmat,
                 use_mmq_prefill,
                 row_tiles,
                 qmmt_min,
                 rdna3_plus,
+                has_fp16,
                 pipelines,
                 iq_buf,
                 iq_mem,
@@ -984,6 +995,7 @@ impl VkContext {
                 attn_scratch_bytes,
                 attn_scratch_mem,
                 q8_scratch,
+                q8_scratch_bytes,
                 q8_scratch_mem,
                 async_pending: AtomicBool::new(false),
                 exec: Mutex::new(ExecState {
@@ -1022,6 +1034,11 @@ impl VkContext {
         self.vram_bytes
     }
 
+    /// Whether the device supports `shaderFloat16` compute arithmetic.
+    pub fn has_fp16(&self) -> bool {
+        self.has_fp16
+    }
+
     /// PCI vendor id of the device (0x1002 AMD, 0x10de NVIDIA, 0x8086 Intel).
     pub fn vendor_id(&self) -> u32 {
         unsafe { self.instance.get_physical_device_properties(self._phys).vendor_id }
@@ -1043,6 +1060,11 @@ impl VkContext {
     /// these only; other integrated GPUs keep the defaults they were measured with.
     pub fn is_amd_apu(&self) -> bool {
         self.vendor_id() == 0x1002 && self.is_integrated()
+    }
+
+    /// Whether split-K heuristics should target smaller workgroup counts (AMD APUs or discrete GPUs with <=2 GiB VRAM).
+    pub fn is_small_gpu(&self) -> bool {
+        crate::select::is_small_gpu(self.is_amd_apu(), self.discrete, self.vram_bytes)
     }
 
     /// Whether the device is an integrated GPU (its device-local heap is system RAM).

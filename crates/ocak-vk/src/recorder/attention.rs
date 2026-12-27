@@ -524,7 +524,15 @@ impl<'a> Recorder<'a> {
         // Flash-style kernel: head_dim 128, n_rel <= 16, and 64 / group query tokens per tile
         // small enough that the staged relative-bias rows cover the tile (group >= 2).
         let group = n_head / n_head_kv.max(1);
-        if self.flash_attn && hd == 128 && n_rel <= 16 && n_head.is_multiple_of(n_head_kv) && (2..=64).contains(&group) {
+        let prefill_pipe = self
+            .ctx
+            .pipelines
+            .inkling_attn_prefill_f2
+            .as_ref()
+            .or(self.ctx.pipelines.inkling_attn_prefill.as_ref());
+        if let Some(p) = prefill_pipe
+            .filter(|_| self.flash_attn && hd == 128 && n_rel <= 16 && n_head.is_multiple_of(n_head_kv) && (2..=64).contains(&group))
+        {
             let pc = [
                 qs.0,
                 qs.1,
@@ -550,12 +558,6 @@ impl<'a> Recorder<'a> {
                 log_floor.to_bits(),
                 n_tok,
             ];
-            let p = self
-                .ctx
-                .pipelines
-                .inkling_attn_prefill_f2
-                .as_ref()
-                .unwrap_or(&self.ctx.pipelines.inkling_attn_prefill);
             self.dispatch_raw(
                 p,
                 &[
@@ -966,7 +968,7 @@ impl<'a> Recorder<'a> {
             self.dep_barrier();
         }
         self.dispatch_raw(
-            &self.ctx.pipelines.attn_sparse,
+            self.ctx.pipelines.attn_sparse.as_ref().expect("attn_sparse requires shaderFloat16"),
             &[q.buf, kv.buf, page_table.buf, ids.buf, cnt.buf, out.buf, scratch],
             bytemuck::cast_slice(&pc),
             n_kv_heads,
@@ -1028,10 +1030,10 @@ impl<'a> Recorder<'a> {
             return Some((pipe, *rows));
         }
         let (pipe, rows) = match head_dim {
-            0..=128 => (p.attention_prefill_128_f2.as_ref().unwrap_or(&p.attention_prefill_128), 64),
+            0..=128 => (p.attention_prefill_128_f2.as_ref().or(p.attention_prefill_128.as_ref())?, 64),
             129..=256 => match &p.attention_prefill_256_f2 {
                 Some(f2) => (f2, 64),
-                None => (&p.attention_prefill_256, p.attention_prefill_256_rows),
+                None => (p.attention_prefill_256.as_ref()?, p.attention_prefill_256_rows),
             },
             257..=512 => (p.attention_prefill_512.as_ref()?, 32),
             _ => return None,
@@ -1267,8 +1269,12 @@ impl<'a> Recorder<'a> {
         // is the one the split below uses (GQA grows it with the context).
         let group = n_heads / n_kv_heads.max(1);
         let gqa = attn_gqa_enabled() && group >= 2 && n_heads.is_multiple_of(n_kv_heads) && head_dim <= 512 && head_dim.is_multiple_of(2);
-        let amd_apu = self.ctx.is_amd_apu();
-        let chunk = if gqa { attn_gqa_chunk(n_t, amd_apu) } else { attn_split_chunk(n_t) };
+        let small_gpu = self.ctx.is_small_gpu();
+        let chunk = if gqa {
+            attn_gqa_chunk(n_t, small_gpu)
+        } else {
+            attn_split_chunk(n_t)
+        };
         let max_split_bytes = n_heads as u64 * n_t.div_ceil(chunk) as u64 * (head_dim as u64 + 2) * 4;
         if !self.attn_split || n_t <= attn_split_min_tokens() || max_split_bytes > self.ctx.attn_scratch_bytes || pos < self.attn_vis_end {
             if let Some(bs) = kv_hadamard_k_bs(head_dim) {
@@ -1331,7 +1337,7 @@ impl<'a> Recorder<'a> {
                 None
             };
         let chunk = if gqa_pipe.is_some() {
-            attn_gqa_chunk(n_t, amd_apu)
+            attn_gqa_chunk(n_t, small_gpu)
         } else {
             attn_split_chunk(n_t)
         };
@@ -1431,9 +1437,9 @@ impl<'a> Recorder<'a> {
         let group = n_heads / n_kv_heads.max(1);
         // More than 256 would need twice the registers of the wide build.
         let gqa = attn_gqa_enabled() && group >= 2 && n_heads.is_multiple_of(n_kv_heads) && head_dim <= 256 && head_dim.is_multiple_of(4);
-        let amd_apu = self.ctx.is_amd_apu();
+        let small_gpu = self.ctx.is_small_gpu();
         let n_t = pos + 1;
-        let chunk = attn_gqa_chunk(n_t, amd_apu);
+        let chunk = attn_gqa_chunk(n_t, small_gpu);
         let n_splits = n_t.div_ceil(chunk);
         let row_floats = n_heads as u64 * n_splits as u64 * (head_dim as u64 + 2);
         let bytes = 2 * row_floats * 4;
@@ -1447,7 +1453,7 @@ impl<'a> Recorder<'a> {
             || kv_hadamard_k_bs(head_dim).is_some()
             || kv_hadamard_v_bs(head_dim).is_some()
             // Both tokens must be split as they would be alone, or the sums round differently.
-            || attn_gqa_chunk(n_t + 1, amd_apu) != chunk
+            || attn_gqa_chunk(n_t + 1, small_gpu) != chunk
             || (n_t + 1).div_ceil(chunk) != n_splits
         {
             return false;

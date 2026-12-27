@@ -424,7 +424,9 @@ impl<'a> Recorder<'a> {
             use_list,
             cols,
         ];
-        let p = &self.ctx.pipelines.qmmg[i];
+        let Some(p) = self.ctx.pipelines.qmmg.get(i) else {
+            return false;
+        };
         self.dispatch_raw(
             p,
             &[w.buf, x.buf, y.buf, self.ctx.iq_buf, lbuf],

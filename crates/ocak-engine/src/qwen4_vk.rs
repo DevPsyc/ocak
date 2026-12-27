@@ -877,7 +877,12 @@ impl Qwen4VkExec {
         let (kh, vh, sd, k_conv) = cpu.ssm_dims();
         let (idx_heads, idx_dim, idx_top_k, idx_kpool) = cpu.idx_params();
         let _ = (idx_heads, idx_top_k);
-        // attn_sparse.comp is written for head_dim 256 and 8 query heads per KV head.
+        // attn_sparse.comp is written for head_dim 256 and 8 query heads per KV head and requires shaderFloat16.
+        if idx_dim > 0 && !ctx.has_fp16() {
+            return Err(EngineError::Unsupported(
+                "qwen4exp sparse attention requires Vulkan shaderFloat16".into(),
+            ));
+        }
         if idx_dim > 0 && (hd != 256 || n_head != 8 * n_kv) {
             return Err(EngineError::Unsupported(format!(
                 "qwen4exp sparse attention supports head_dim 256 with 8 query heads per KV head (got head_dim {hd}, {n_head} heads, {n_kv} KV heads)"

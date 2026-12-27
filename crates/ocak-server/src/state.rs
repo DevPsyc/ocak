@@ -463,7 +463,7 @@ impl AppState {
             Some(d) if d.vendor_id == 0x10de => ocak_sysfs::discover_nvidia_gpu(Some(&d.name))
                 .map(|g| g.telemetry().vram_total_bytes)
                 .filter(|&b| b > 0)
-                .unwrap_or_else(|| if d.vram_bytes > 0 { d.vram_bytes } else { 12 << 30 }),
+                .unwrap_or(if d.vram_bytes > 0 { d.vram_bytes } else { 12 << 30 }),
             _ => gpu
                 .as_ref()
                 .map(|g| {

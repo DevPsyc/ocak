@@ -21,13 +21,16 @@ pub fn sorted_json(v: &serde_json::Value) -> serde_json::Value {
 /// `v` as Python's `json.dumps(v, ensure_ascii=False)` writes it.
 pub fn python_json(v: &serde_json::Value) -> String {
     let mut out = String::new();
-    py_json(v, None, 0, &mut out);
+    py_json(v, None, PY_SEPARATORS, 0, &mut out);
     out
 }
 
-/// JSON text as Python's `json.dumps(v, ensure_ascii=False, indent=indent)` writes it (what HF chat templates get from
-/// `tojson`): `", "` and `": "` separators on one line, or one item per line with `indent` spaces per level.
-fn py_json(v: &serde_json::Value, indent: Option<usize>, level: usize, out: &mut String) {
+/// `json.dumps`' own item and key separators on one line.
+const PY_SEPARATORS: (&str, &str) = (", ", ": ");
+
+/// JSON text as Python's `json.dumps(v, ensure_ascii=False, indent=indent, separators=seps)` writes it (what HF chat
+/// templates get from `tojson`): on one line, or one item per line with `indent` spaces per level.
+fn py_json(v: &serde_json::Value, indent: Option<usize>, seps: (&str, &str), level: usize, out: &mut String) {
     use serde_json::Value;
     let newline = |out: &mut String, level: usize| {
         if let Some(n) = indent {
@@ -35,7 +38,7 @@ fn py_json(v: &serde_json::Value, indent: Option<usize>, level: usize, out: &mut
             out.extend(std::iter::repeat_n(' ', n * level));
         }
     };
-    let item_sep = if indent.is_some() { "," } else { ", " };
+    let (item_sep, key_sep) = seps;
     match v {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -66,7 +69,7 @@ fn py_json(v: &serde_json::Value, indent: Option<usize>, level: usize, out: &mut
                     out.push_str(item_sep);
                 }
                 newline(out, level + 1);
-                py_json(x, indent, level + 1, out);
+                py_json(x, indent, seps, level + 1, out);
             }
             newline(out, level);
             out.push(']');
@@ -78,9 +81,9 @@ fn py_json(v: &serde_json::Value, indent: Option<usize>, level: usize, out: &mut
                     out.push_str(item_sep);
                 }
                 newline(out, level + 1);
-                py_json(&Value::String(k.clone()), None, 0, out);
-                out.push_str(": ");
-                py_json(x, indent, level + 1, out);
+                py_json(&Value::String(k.clone()), None, seps, 0, out);
+                out.push_str(key_sep);
+                py_json(x, indent, seps, level + 1, out);
             }
             newline(out, level);
             out.push('}');
@@ -673,12 +676,24 @@ impl JinjaTemplate {
                 let indent = kwargs.get::<Option<usize>>("indent")?.map(|n| n.min(64));
                 let _: Option<bool> = kwargs.get("ensure_ascii")?;
                 let sort: Option<bool> = kwargs.get("sort_keys")?;
+                let seps: Option<Vec<String>> = kwargs.get("separators")?;
                 kwargs.assert_all_used()?;
+                let seps = match seps.as_deref() {
+                    Some([item, key]) => (item.as_str(), key.as_str()),
+                    Some(_) => {
+                        return Err(minijinja::Error::new(
+                            minijinja::ErrorKind::InvalidOperation,
+                            "separators must be a pair",
+                        ))
+                    }
+                    None if indent.is_some() => (",", ": "),
+                    None => PY_SEPARATORS,
+                };
                 let j =
                     serde_json::to_value(&v).map_err(|e| minijinja::Error::new(minijinja::ErrorKind::BadSerialization, e.to_string()))?;
                 let j = if sort == Some(true) { sorted_json(&j) } else { j };
                 let mut out = String::new();
-                py_json(&j, indent, 0, &mut out);
+                py_json(&j, indent, seps, 0, &mut out);
                 Ok(out)
             },
         );
@@ -1276,6 +1291,28 @@ mod jinja_tests {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(19_723), (2024, 1, 1));
         assert_eq!(strftime_now("%Y").len(), 4);
+    }
+
+    #[test]
+    fn tojson_takes_separators() {
+        // Expected text from Python's `json.dumps`. Spark X2.6 writes its tools with `(',', ':')`.
+        let x = serde_json::json!({"a": {}, "b": [1, "a, b: c"]});
+        for (args, want) in [
+            ("separators=(',', ':')", r#"{"a":{},"b":[1,"a, b: c"]}"#),
+            ("separators=(', ', ': ')", r#"{"a": {}, "b": [1, "a, b: c"]}"#),
+            ("separators=[',', ':'], sort_keys=true", r#"{"a":{},"b":[1,"a, b: c"]}"#),
+            ("separators=none", r#"{"a": {}, "b": [1, "a, b: c"]}"#),
+            (
+                "separators=(',', ':'), indent=1",
+                "{\n \"a\":{},\n \"b\":[\n  1,\n  \"a, b: c\"\n ]\n}",
+            ),
+        ] {
+            let t = JinjaTemplate::new(&format!("{{{{ x | tojson({args}) }}}}"), "", "").unwrap();
+            let got = t.env.get_template("chat").unwrap().render(minijinja::context! { x => x });
+            assert_eq!(got.unwrap(), want, "{args}");
+        }
+        let t = JinjaTemplate::new("{{ 1 | tojson(separators=(',',)) }}", "", "").unwrap();
+        assert!(t.render(&[], false, false).is_err());
     }
 
     #[test]

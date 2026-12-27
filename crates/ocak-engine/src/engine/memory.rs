@@ -112,12 +112,14 @@ fn plan_memory_with(
     let mut weight_bytes = g.file_len().saturating_sub(offloaded_expert_bytes(g, &cfg.arch, n_cpu_moe));
     // Vulkan's generic VkExec uses the Q8 KV layout; HIP keeps packed FP16.
     let generic = !spec.custom_exec;
+    let (total_vram, discrete) = vram_info.map_or((None, false), |(t, d)| (Some(t), d));
+    let dense_overhead = crate::fit::dense_reserve_overhead(total_vram, discrete);
     // A dense model too big for VRAM keeps its last layers in host memory anyway, and `VkExec` reserves the
     // exact KV before placing layers: let the KV push a few more layers out instead of clamping the context
     // to 2048 (KV capped at a quarter of free VRAM).
     if matches!(backend, BackendKind::Vulkan) && generic && cfg.moe.is_none() {
-        // Only for weights that spill anyway (with `VkExec`'s 1 GiB reserve): a model that fits keeps its clamp.
-        if let Some(free) = free_vram.filter(|&f| weight_bytes + (1 << 30) > f) {
+        // Only for weights that spill anyway (with `VkExec`'s reserve): a model that fits keeps its clamp.
+        if let Some(free) = free_vram.filter(|&f| weight_bytes + dense_overhead * 2 > f) {
             weight_bytes = weight_bytes.min(free - free / 4);
         }
     }
@@ -228,7 +230,7 @@ fn plan_memory_with(
             let pages = (max_ctx.div_ceil(PAGE_TOKENS) as u64 + 16) * global;
             let mut room = budget.saturating_sub(pages);
             if matches!(backend, BackendKind::Vulkan) && cfg.moe.is_none() {
-                room = room.min(free.saturating_sub(g.file_len() + pages + (512 << 20)));
+                room = room.min(free.saturating_sub(g.file_len() + pages + dense_overhead));
             }
             plan.fit_leases(swa * plan.ring_pages as u64, room);
         }
@@ -651,17 +653,14 @@ fn cap_kv_pages_for_vulkan_fixed(n_pages: usize, max_ctx: usize, page_bytes: u64
     (n_pages.min(cap).max(min_pages(max_ctx)), max_ctx)
 }
 
-/// Headroom left free when sizing the KV cache: 512 MiB on AMD APUs, 256 MiB / 384 MiB on <=4 GiB discrete cards
-/// (by free VRAM, matching the smaller Vulkan scratch buffers), and 768 MiB on larger or integrated GPUs.
-pub(crate) fn kv_budget_margin(free: u64, total_vram: Option<u64>, discrete: bool, apu: bool) -> u64 {
+/// Headroom left free when sizing the KV cache: 512 MiB on AMD APUs, 384 MiB on <=4 GiB discrete cards
+/// (128 MiB above `dense_reserve_overhead`'s 256 MiB so `VkContext::new()` allocations never push clamped
+/// contexts into host-memory layer spills), and 768 MiB on larger or integrated GPUs.
+pub(crate) fn kv_budget_margin(total_vram: Option<u64>, discrete: bool, apu: bool) -> u64 {
     if apu {
         512 << 20
     } else if discrete && total_vram.is_some_and(|t| t > 0 && t <= (4u64 << 30)) {
-        if free > 0 && free <= (2560 << 20) {
-            256 << 20
-        } else {
-            384 << 20
-        }
+        384 << 20
     } else {
         768 << 20
     }
@@ -694,6 +693,6 @@ fn vram_kv_budget(free: Option<u64>, weight_bytes: u64, vram_info: Option<(u64, 
         Some((t, d)) => (Some(t), d),
         None => (None, false),
     };
-    let margin = kv_budget_margin(free, total_vram, discrete, apu);
+    let margin = kv_budget_margin(total_vram, discrete, apu);
     Some(free.saturating_sub(weight_bytes).saturating_sub(margin))
 }

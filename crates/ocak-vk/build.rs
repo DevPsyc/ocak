@@ -676,6 +676,14 @@ fn main() {
             src.to_string(),
             vec![format!("-D{def}"), gdef.to_string()],
         ));
+        if kind == 0 {
+            // Separate FP32 shared-memory build for GPUs without shaderFloat16 (keeps FP16/PACK16 builds untouched).
+            jobs.push((
+                format!("{prefix}_{name}_f32s"),
+                src.to_string(),
+                vec![format!("-D{def}"), gdef.to_string(), "-DF32_SMEM".to_string()],
+            ));
+        }
         if kind < 2 && !matches!(name, "f16" | "f32" | "bf16") {
             jobs.push((
                 format!("{prefix}_{name}_p16"),

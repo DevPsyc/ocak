@@ -1132,7 +1132,93 @@ impl Pipelines {
                     bp(pack16_spv!("qmmt_q2_0"), "qmmt_q2_0", 4, 36)?,
                 ]
             } else {
-                Vec::new()
+                vec![
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_q4_k_f32s.spv")), "qmmt_q4_k", 4, 36)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_q5_k_f32s.spv")), "qmmt_q5_k", 4, 36)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_q6_k_f32s.spv")), "qmmt_q6_k", 4, 36)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_q2_k_f32s.spv")), "qmmt_q2_k", 4, 36)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_q3_k_f32s.spv")), "qmmt_q3_k", 4, 36)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_q8_0_f32s.spv")), "qmmt_q8_0", 4, 36)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_q4_0_f32s.spv")), "qmmt_q4_0", 4, 36)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_f16_f32s.spv")), "qmmt_f16", 4, 36)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_f32_f32s.spv")), "qmmt_f32", 4, 36)?,
+                    bp(
+                        include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_iq3_s_f32s.spv")),
+                        "qmmt_iq3_s",
+                        4,
+                        36,
+                    )?,
+                    bp(
+                        include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_iq3_xxs_f32s.spv")),
+                        "qmmt_iq3_xxs",
+                        4,
+                        36,
+                    )?,
+                    bp(
+                        include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_iq2_xs_f32s.spv")),
+                        "qmmt_iq2_xs",
+                        4,
+                        36,
+                    )?,
+                    bp(
+                        include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_iq2_s_f32s.spv")),
+                        "qmmt_iq2_s",
+                        4,
+                        36,
+                    )?,
+                    bp(
+                        include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_iq2_xxs_f32s.spv")),
+                        "qmmt_iq2_xxs",
+                        4,
+                        36,
+                    )?,
+                    bp(
+                        include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_iq1_s_f32s.spv")),
+                        "qmmt_iq1_s",
+                        4,
+                        36,
+                    )?,
+                    bp(
+                        include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_iq1_m_f32s.spv")),
+                        "qmmt_iq1_m",
+                        4,
+                        36,
+                    )?,
+                    bp(
+                        include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_iq4_xs_f32s.spv")),
+                        "qmmt_iq4_xs",
+                        4,
+                        36,
+                    )?,
+                    bp(
+                        include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_iq4_nl_f32s.spv")),
+                        "qmmt_iq4_nl",
+                        4,
+                        36,
+                    )?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_bf16_f32s.spv")), "qmmt_bf16", 4, 36)?,
+                    bp(
+                        include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_nvfp4_f32s.spv")),
+                        "qmmt_nvfp4",
+                        4,
+                        36,
+                    )?,
+                    bp(
+                        include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_ptq1_0_f32s.spv")),
+                        "qmmt_ptq1_0",
+                        4,
+                        36,
+                    )?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_q5_0_f32s.spv")), "qmmt_q5_0", 4, 36)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_q5_1_f32s.spv")), "qmmt_q5_1", 4, 36)?,
+                    bp(
+                        include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_mxfp4_f32s.spv")),
+                        "qmmt_mxfp4",
+                        4,
+                        36,
+                    )?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmt_q2_0_f32s.spv")), "qmmt_q2_0", 4, 36)?,
+                ]
             },
             qmmg: if has_fp16 {
                 vec![

@@ -71,7 +71,7 @@ fn limits(name: &str, spv: &[u8]) -> Limits {
 
 /// Whether a SPIR-V module name belongs to the set of pipelines gated on `has_fp16` in `Pipelines::create`.
 fn is_fp16_gated(base: &str) -> bool {
-    base.starts_with("qmmt_")
+    (base.starts_with("qmmt_") && !base.ends_with("_f32s"))
         || base.starts_with("qmmg_")
         || base.starts_with("attn_sparse")
         || base.starts_with("attention_prefill_cm")

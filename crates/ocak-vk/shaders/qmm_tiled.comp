@@ -126,20 +126,37 @@ void main() {
 #else
         // Packed FP16 FMA (v_pk_fma_f16: 2x rate on AMD GCN 5 / RDNA), flushed to FP32 each
         // BK=32 K-tile so conversion overhead is 4x lower while keeping accumulation accurate.
+        // Prefetch the next k-step's LDS slice into registers before issuing the current step's
+        // FMAs so ds_read latency overlaps with v_pk_fma_f16 execution.
         f16vec2 sub[TN][TM / 2u];
         for (uint j = 0u; j < TN; j++)
             for (uint i = 0u; i < TM / 2u; i++) sub[j][i] = f16vec2(float16_t(0.0));
+        uint wbase_t = tx * TM;
+        uint xbase_t = ty * TN;
+        f16vec2 wr[TM / 2u];
+        f16vec2 xr[TN / 2u];
+        for (uint i = 0u; i < TM / 2u; i++) wr[i] = f16vec2(ws[wbase_t + i * 2u], ws[wbase_t + i * 2u + 1u]);
+        for (uint j = 0u; j < TN / 2u; j++) xr[j] = f16vec2(xs[xbase_t + j * 2u], xs[xbase_t + j * 2u + 1u]);
         for (uint kk = 0u; kk < BK; kk++) {
-            f16vec2 wr[TM / 2u];
-            float16_t xr[TN];
-            for (uint i = 0u; i < TM / 2u; i++) {
-                uint base = kk * WS + tx * TM + i * 2u;
-                wr[i] = f16vec2(ws[base], ws[base + 1u]);
+            f16vec2 nwr[TM / 2u];
+            f16vec2 nxr[TN / 2u];
+            if (kk + 1u < BK) {
+                uint wb = (kk + 1u) * WS + wbase_t;
+                uint xb2 = (kk + 1u) * XS + xbase_t;
+                for (uint i = 0u; i < TM / 2u; i++) nwr[i] = f16vec2(ws[wb + i * 2u], ws[wb + i * 2u + 1u]);
+                for (uint j = 0u; j < TN / 2u; j++) nxr[j] = f16vec2(xs[xb2 + j * 2u], xs[xb2 + j * 2u + 1u]);
             }
-            for (uint j = 0u; j < TN; j++) xr[j] = xs[kk * XS + ty * TN + j];
-            for (uint j = 0u; j < TN; j++) {
-                f16vec2 xv = f16vec2(xr[j]);
-                for (uint i = 0u; i < TM / 2u; i++) sub[j][i] = fma(wr[i], xv, sub[j][i]);
+            for (uint j = 0u; j < TN / 2u; j++) {
+                f16vec2 xv0 = f16vec2(xr[j].x);
+                f16vec2 xv1 = f16vec2(xr[j].y);
+                for (uint i = 0u; i < TM / 2u; i++) {
+                    sub[j * 2u][i] = fma(wr[i], xv0, sub[j * 2u][i]);
+                    sub[j * 2u + 1u][i] = fma(wr[i], xv1, sub[j * 2u + 1u][i]);
+                }
+            }
+            if (kk + 1u < BK) {
+                for (uint i = 0u; i < TM / 2u; i++) wr[i] = nwr[i];
+                for (uint j = 0u; j < TN / 2u; j++) xr[j] = nxr[j];
             }
         }
         for (uint j = 0u; j < TN; j++)

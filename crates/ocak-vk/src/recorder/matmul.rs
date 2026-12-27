@@ -568,8 +568,14 @@ impl<'a> Recorder<'a> {
             let p = &self.ctx.pipelines.qmmt[qmmt_index(ty)];
             let (gx, gy) = (m.div_ceil(QMMT_BM), batch.div_ceil(QMMT_BN));
             // Small m with large k (e.g. 24-row hyper-connection / router weights) gives only a
-            // few workgroups: split K across workgroup z and sum the partials.
-            let splits = if gx * gy < 40 { (160 / (gx * gy)).min(k / 512).min(32) } else { 1 };
+            // few workgroups: split K across workgroup z and sum the partials. On AMD APUs (2-16 CUs),
+            // use smaller thresholds so medium K/V projections do not over-split.
+            let (split_thresh, split_target) = if self.ctx.is_amd_apu() { (16u32, 32u32) } else { (40u32, 160u32) };
+            let splits = if gx * gy < split_thresh {
+                (split_target / (gx * gy)).min(k / 512).min(32)
+            } else {
+                1
+            };
             let part = batch as u64 * m as u64 * 4;
             if splits >= 2 && self.scratch_cursor.is_multiple_of(4) && part * splits as u64 <= self.ctx.attn_scratch_bytes {
                 let bytes = part * splits as u64;

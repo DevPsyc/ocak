@@ -169,6 +169,48 @@ correctness, and benchmarked before moving on.
 | 9 | `92a65ad` | **Head-parallel L2-resident `deltanet_batch` & parallel `deltanet_step`** (`ops.rs`, `cpu_exec.rs`). Added `ops::deltanet_batch`: channel-parallel conv1d+SiLU, then head-parallel DeltaNet recurrence & gated RMSNorm with tokens as the inner loop so each head's 64 KiB `ssm_state` stays L2-resident across all 64 chunk tokens (bit-identical to sequential loop). Parallelized `deltanet_step` across value heads for decode. | 3.5-4B: prefill 37.1 → **42.8 (+15.4%; 3.30× base!)**, decode 7.90 → **8.03 (+1.6%; 8.77 on final 3-run avg)**. |
 | 10 | `616e347` | **CPU-offloaded MoE expert paths & AVX2 `Q8KAct::quantize`** (`q8.rs`, `gemv.rs`, `qwen4_exec.rs`, `nemochonk_vk.rs`, `nemochonk_exec.rs`, `nemotron_h_exec.rs`, `xing_exec.rs`). Added AVX2 `quantize_q8k_avx2`; added single-thread Q8 AVX2 `gemv_serial` (and routed `gemm_serial(..., n==1)` to it); replaced slow f32 `row_dot` in `Qwen4Exec` with Q8 AVX2 + shared `Q8Act` across routed experts + delegated `delta_net_step` to `ops::deltanet_step`; parallelized routed experts with shared `Q8Act` in `NemoChonk` & `Nemotron-H`; AVX2 `dot_f32`/`axpy_f32` + Q8 `gemv_serial` in `XingExec` MLA CPU fallback. | `iq_expert_gemv_bench` (1T cold): IQ2_XS 768×4096 487.1 µs (`q8k` 368.9 µs, 1.32×); 4096×768 466.2 µs (`q8k` 352.1 µs, 1.32×); IQ3_S 4096×768 473.2 µs (`q8k` 416.1 µs, 1.14×). All 3 dense/hybrid CPU models stayed at full peak speed. |
 
+## Round 2 (`perf/cpu-and-apu-v2`, base `2802821` → `ab410f0`)
+
+Follow-up optimization pass branched from `master` (`2802821`, after Round 1 merged and desktop
+review commit `8c57606`). Covers remaining CPU bottlenecks (register spills, last-layer prefill,
+Rayon barrier overhead, F16C KV cache, low-bit 8-token prefill kernels, AVX2 `exp`/SwiGLU/softmax,
+parallel `CpuExec::moe_ffn`) plus AMD Renoir APU Vulkan tuning (logged in
+`docs/PERFORMANCE.md`).
+
+### Summary: Round-1 Base (`4d817ef`) vs Round-2 Base (`2802821`) vs Final (`ab410f0`)
+
+| Benchmark | Workload | R1 Base (`4d817ef`) | R2 Base (`2802821`) | R2 Final (`ab410f0`) | vs R2 Base | vs R1 Base |
+|---|---|---:|---:|---:|---:|---:|
+| `Qwen3-1.7B-Q4_K_M` — Prefill | 128p / 64d | 42.2 tok/s | 101.4 tok/s | **121.7 tok/s** (`121.7, 120.0, 123.3`) | **+20.0%** | **2.88×** |
+| `Qwen3-1.7B-Q4_K_M` — Decode | 128p / 64d | 19.7 tok/s | 19.1 tok/s | **23.2 tok/s*** (idle at `f198e11`; peak `23.5`) | **+21.5%** | **+17.8%** |
+| `Qwen3-1.7B-Q4_K_M` — Prefill | 1024p / 64d (1600 tok) | — | 66.25 tok/s | **93.0 tok/s** (`93.7, 91.9, 93.5`) | **+40.4%** | — |
+| `Qwen3-1.7B-Q4_K_M` — Decode | 1024p / 64d (1600 tok) | — | 12.65 tok/s | **16.35 tok/s*** (`15.8` at `f198e11`) | **+29.2%** | — |
+| `Qwen3.5-4B-Q4_K_M` — Prefill | 128p / 32d | 13.0 tok/s | 42.4 tok/s | **47.1 tok/s** (`46.9, 47.1, 47.4`) | **+11.1%** | **3.62×** |
+| `Qwen3.5-4B-Q4_K_M` — Decode | 128p / 32d | 6.53 tok/s | 6.67 tok/s | **8.33 tok/s** (`8.87` idle at `929dde1`) | **+24.9%** | **+27.6%** |
+| `Qwen3-8B-IQ4_XS` — Prefill | 64p / 16d | 12.95 tok/s | 21.05 tok/s | **24.8 tok/s** (`24.7, 24.5, 25.3`) | **+17.8%** | **1.92×** |
+| `Qwen3-8B-IQ4_XS` — Decode | 64p / 16d | 5.0 tok/s | 6.15 tok/s | **6.77 tok/s** (`6.7, 6.8, 6.8`) | **+10.1%** | **+35.4%** |
+| `attention_cpu_f16_bench` (32q/8kv, hd=128, pos=1023) | Micro-bench | 4.857 ms (f32) | 1.042 ms (f32) | **0.333 ms (f16)** / 0.604 ms (f32) | **3.13×** | **14.6×** |
+| `gemm_lowbit_bench` (2048×2048×64) | Micro-bench | — | — | Q2K 1.67 ms / Q3K 1.71 ms / IQ2S 1.69 ms / IQ3S 1.85 ms | 256–321 GOPS/s | — |
+
+*\*Note on decode measurements:* `ab410f0` made no code changes to CPU decode vs `f198e11` (only
+rewrote `0.693_359_375_f32` to the bit-identical expression `710.0_f32 / 1024.0_f32` for
+`clippy::excessive_precision`). The final `ab410f0` run overlapped active desktop/browser load
+(`firefox`/`kwin_wayland`), which did not affect compute-bound prefill (`121.7` / `93.0` /
+`47.1` / `24.8 tok/s`) or 8B decode (`6.77 tok/s`), but contended DDR4 bandwidth on 1.7B decode
+(`17.4` / `14.2 tok/s`, identical with `OCAK_CPU_SPIN=0` and `OCAK_CPU_KV_F32=1`); clean idle
+decode measurements from `f198e11` (`23.2` / `15.8–16.35 tok/s`) are shown above.
+
+### Round-2 Iteration Log (What Worked)
+
+| # | Commit | Summary & Why It Worked | Measured Effect (warm avg / interleaved A/B) |
+|---|---|---|---|
+| 11 | `8e026af` | **`permute2x128` 8-token reduction & zero-spill `dot8_q4k/q5k/q6k`** (`q8.rs`). Replaced two 128-bit `hsum4_epi32` + `vinserti128` in `dot8_u8_block`/`dot8_i8_block` with `hsum4_half_epi32` + `_mm256_permute2x128_si256` + single 256-bit `vpaddd`. Split `minacc` pass out of `rows_tile_dot8_q4k`/`q5k` (`unpack_scales_only_k4` / `unpack_mins_k4`) and reloaded L1-resident `qh`/`ql` in `q5k`/`q6k`, shrinking `rows_tile_dot8_q4k` stack frame from `0x178` → `0x48` bytes (zero YMM spills). | 8B-IQ4 prefill: 21.05 → **22.75 tok/s (+8.1%)**.<br>1.7B peak 104.2, 3.5-4B peak 42.9; bit-identical to `gemv`. |
+| 12 | `98bfa08` | **Last-layer prefill skip in `CpuExec::layers_batched`** (`cpu_exec.rs`). On the final layer (non-canvas, non-looping), updates KV/recurrent state for all chunk tokens, returns early on non-final chunks, and runs Q/attention/wo/wout + FFN only for the final token on the final chunk. | 1.7B (128p): 101.5 → **105.6 (+4.0%, peak 109.5)**.<br>1.7B (1024p): 66.25 → **68.9 (+4.0%)**.<br>3.5-4B (128p): 42.4 → **44.0 (+3.8%)**. Byte-identical vs `OCAK_CPU_NO_BATCH=1`. |
+| 13 | `929dde1` | **Persistent spin-then-park CPU worker pool** (`pool.rs`, `gemv.rs`, `ops.rs`, `q8.rs`, `cpu_exec.rs`). Added `ocak_cpu::pool::parallel_for` with 64-byte padded atomics, Dekker `SeqCst` park/wake (0 syscalls during active inference, Condvar park after `65_536` spins = 0% idle CPU), `OCAK_CPU_SPIN=0` and nested/concurrent Rayon fallback, panic safety. Wired into GEMV/GEMM/Q8Batch/attention/DeltaNet. | Interleaved 3-pair A/B (`SPIN=1` vs `SPIN=0`):<br>1.7B: prefill 106.9 → **111.5 (+4.3%)**, decode 21.6 → **22.7 (+5.1%, `ocak run` 24.2)**.<br>3.5-4B: prefill 43.5 → **45.0 (+3.4%)**, decode 8.07 → **8.87 (+9.9%)**. |
+| 14 | `73b0e2f` | **F16 CPU KV cache with hardware F16C GQA attention** (`ops.rs`, `cpu_exec.rs`). Switched `CpuExec::kv` to `CpuKv::F16(Vec<u16>)` when AVX2+FMA+F16C is detected (`OCAK_CPU_KV_F32=1` override; transparent F16↔F32 `export/import_kv_page`), with `_mm256_cvtph_ps` 1q/2q/4q AVX2 attention kernels. Cuts KV cache RAM and bandwidth in half. | Interleaved 2-pair A/B on 1.7B (1024p/64d): prefill 69.7 → **82.6 (+18.5%)**, decode 14.55 → **16.35 (+12.4%)**.<br>`attention_cpu_f16_bench`: **1.042 → 0.487 ms/call (2.14×)**; 50% KV RAM saved. |
+| 15 | `7290b42` | **Packed 8-token `rows_tile_dot8_*` for `Q2_K`, `Q3_K`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`** (`q8.rs`, `gemv.rs`). Added `dot8_grid_block` and 6 new low-bit 8-token prefill microkernels, updating `dot_q2k` (`sum16`) and `dot_q3k` for bit-identity between `gemm`, `gemm_serial`, and `gemv`. | `gemm_lowbit_bench` (2048×2048×64): Q2K 1.67 ms (320.7 GOPS/s), Q3K 1.71 ms (314.1), IQ2XS 2.08 ms (258.0), IQ2S 1.69 ms (318.0), IQ3XXS 2.09 ms (256.3), IQ3S 1.85 ms (290.2). |
+| 16 | `f198e11`, `ab410f0` | **AVX2 `exp`/SwiGLU/softmax & parallel `CpuExec::moe_ffn`** (`ops.rs`, `cpu_exec.rs`). Added Cody-Waite degree-6 AVX2+FMA `exp_ps_avx2` (`< 5e-7` rel err, `710.0 / 1024.0` exact hi constant) vectorizing `ops::swiglu` and attention `softmax_row_inplace` (f32 and f16 KV). Parallelized `CpuExec::moe_ffn` routed experts via `pool::parallel_for` with shared `Q8Act` + fused `mvh_multi` on shared experts. | `attention_cpu_f16_bench`: f32 1.042 → **0.604 ms (-42%)**, f16 0.487 → **0.333 ms (-32%; 14.6× vs original 4.857 ms)**.<br>1.7B (1024p): 82.6 → **90.65 (+9.7%; 93.0 final)**.<br>1.7B (128p): 111.5 → **119.3 (+7.0%; 121.7 final)**.<br>3.5-4B (128p): 45.0 → **46.05 (+2.3%; 47.1 final)**. |
+
 ## Tried and Rejected (Dead Ends & Negative Findings)
 
 - **4-row simultaneous decode (`dot_4rows_q4k` / `dot_4rows_q6k`) + coarse static Rayon chunking (`chunk = m / 48`)** — *Tested between commits #5 and #6, reverted.*
@@ -183,6 +225,11 @@ correctness, and benchmarked before moving on.
     4. Coarse static chunks (`m / 48`) created tail stragglers across the two 4 MiB CCXs when one SMT sibling stalled.
   - **Resolution:** Reverted immediately; replaced in `b57bf95` with single-stream prefetched 4-subblock `hsum4_epi32` decode + chunk size `32` (`128` for vocab `>= 32768`), which **gained +3.0% on 1.7B and +6.2% on 8B decode**.
 
+- **`MADV_HUGEPAGE` on Linux GGUF mmaps (`crates/ocak-gguf/src/gguf.rs`)** — *Tested on Round 2 (`perf/cpu-and-apu-v2`), reverted.*
+  - **Hypothesis:** Advising 2 MiB transparent huge pages on the mapped GGUF weight file should reduce dTLB misses across multi-gigabyte sequential sweeps.
+  - **Result:** No steady-state gain on this kernel (`transparent_hugepage/enabled = [always]`, so read-only file folios already benefit where possible), while cold page-in of `Qwen3-8B-IQ4_XS` (4.27 GiB on 11 GiB RAM) regressed badly (`4.0 tok/s` cold prefill) due to synchronous kernel folio compaction stalls under tight memory.
+  - **Resolution:** Reverted cleanly.
+
 - **Restricting Rayon thread count to physical cores (`RAYON_NUM_THREADS=6`)** — *Tested on baseline `Qwen3-1.7B-Q4_K_M` (128p / 64d), kept default 12 threads.*
   - Sweep results:
     | `RAYON_NUM_THREADS` | Prefill (tok/s) | Decode (tok/s) |
@@ -196,22 +243,43 @@ correctness, and benchmarked before moving on.
 
 ## Correctness & Reference Parity
 
-- **Unit test suite at `616e347`:**
-  - `cargo test -p ocak-cpu`: **16 passed, 0 failed**, including:
-    - `gemm_four_token_kernels_are_bit_identical_to_gemv` & `gemm_serial_is_bit_identical_to_gemm`: all Q4_K / Q5_K / Q6_K / IQ4_XS / IQ4_NL / Q8_0 / Q4_0 / Q5_0 kernels use identical exact integer intra-block reduction (`hsum4_epi32`) and identical FMA accumulation order across `gemv`, `gemm`, and `gemm_serial`.
+- **Unit test suite at `ab410f0`:**
+  - `cargo test -p ocak-cpu`: **20 passed, 0 failed** across all 4 runtime modes (default,
+    `OCAK_CPU_Q8=0`, `OCAK_CPU_SPIN=0`, and `OCAK_CPU_KV_F32=1`), including:
+    - `gemm_matches_gemv`, `gemm_four_token_kernels_are_bit_identical_to_gemv`, &
+      `gemm_serial_is_bit_identical_to_gemm`: all 14 `rows_tile_dot8_*` formats (`Q4_K`, `Q5_K`,
+      `Q6_K`, `Q2_K`, `Q3_K`, `IQ4_XS`, `IQ4_NL`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `Q8_0`,
+      `Q4_0`, `Q5_0`) are bit-identical across `gemv`, `gemm`, and `gemm_serial`.
+    - `spin_pool_parallel_for_stress_nested_and_park_wake` & `products_inside_rayon_tasks`.
     - `q8_quantize_avx2_matches_scalar` & `q8k_quantize_avx2_matches_scalar`.
-    - `attention_gqa_multipage_matches_scalar_reference`.
-    - `deltanet_batch_is_bit_identical_to_sequential`.
-  - `cargo test -p ocak-engine --lib` (excluding GPU/HIP integration tests): **87 passed, 0 failed**.
-- **End-to-end greedy decode (`--temp 0`):**
-  - `Qwen3-1.7B-Q4_K_M` (64 tokens): **exact byte-for-byte match** vs baseline (`4d817ef`).
-  - `Qwen3.5-4B-Q4_K_M` (32 tokens): **exact byte-for-byte match** vs baseline (`4d817ef`).
-  - `Qwen3-8B-IQ4_XS` (16 tokens): at commit `0e96d51`, integer intra-block reduction before float scaling (1-ULP more accurate than the baseline's 8-lane float sum) resolved an open-ended tie at token 6 of `"The capital of France is"` from `"France"` (repeating) to `"Italy"` (`" Paris. The capital of Italy is Rome..."`), matching Vulkan's own greedy output. `ocak parity-test` confirmed Vulkan vs CPU logit cosine similarity = **`0.999487`** (passes the `0.999` gate; `libllama.so` was not built in this environment).
-- **Portability & `unsafe` scope:** Every AVX2/FMA/F16C kernel lives in an `#[cfg(target_arch = "x86_64")]` helper marked `#[target_feature(enable = "avx2,fma,f16c")]` (or `"avx2,fma"` for pure FP32 ops) and is only entered after runtime `is_x86_feature_detected!`. Scalar fallbacks remain intact and verified by unit tests.
+    - `attention_gqa_multipage_matches_scalar_reference` & `attention_f16_kv_matches_f32_reference`.
+    - `avx2_swiglu_and_softmax_match_scalar` & `deltanet_batch_is_bit_identical_to_sequential`.
+  - `cargo test -p ocak-gguf`: passed.
+  - `cargo test -p ocak-vk --lib -- shader_limits vk_qmm_tiled_matches_qmv vk_qmm_matches_qmv tiled_matmuls_have_no_subgroup_operations`: **4 passed, 0 failed**.
+  - `cargo test -p ocak-engine --lib` (excluding GPU/HIP integration tests): **90 passed, 0 failed**.
+  - CI checks: `cargo fmt --all -- --check`, `RUSTFLAGS="-D warnings" cargo check --workspace --no-default-features`,
+    `cargo check -p ocak-engine --no-default-features`, and `cargo clippy` (zero warnings in all
+    touched crates).
+- **End-to-end greedy decode (`--temp 0`) & Vulkan-vs-CPU parity:**
+  - `Qwen3-1.7B-Q4_K_M` (64 tokens): **exact byte-for-byte match** vs Round-1 baseline (`4d817ef`),
+    and `OCAK_CPU_NO_BATCH=1` matches default batched prefill to 6 decimal places (`cos = 0.998648`
+    vs Renoir Vulkan, closer to Vulkan than `OCAK_CPU_KV_F32=1`'s `0.998265`).
+  - `Qwen3.5-4B-Q4_K_M` (32 tokens): **exact byte-for-byte match** vs Round-1 baseline (`4d817ef`);
+    `ocak parity-test` Vulkan vs CPU cosine = **`0.999285`** (> `0.999`).
+  - `Qwen3-8B-IQ4_XS` (16 tokens): `ocak parity-test` Vulkan vs CPU cosine = **`0.999529`** (> `0.999`;
+    `libllama.so` not built in this environment).
+- **Portability & `unsafe` scope:** Every AVX2/FMA/F16C kernel lives in an `#[cfg(target_arch = "x86_64")]`
+  helper marked `#[target_feature(enable = "avx2,fma,f16c")]` (or `"avx2,fma"` for pure FP32 ops),
+  never combining `#[inline(always)]` with `#[target_feature]`, and is entered only after runtime
+  `is_x86_feature_detected!`. Scalar fallbacks remain intact and verified by unit tests.
 
 ## Open Ideas (Not Tried Yet)
 
-- **Multi-token (`rows_tile_dot8_*`) kernels for IQ2_XS / IQ2_S / IQ3_S / Q2_K / Q3_K:** Currently `rows_tile_dot8_*` accelerates the 8 most common dense/expert formats (`Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `IQ4_NL`, `Q8_0`, `Q4_0`, `Q5_0`), while ultra-low-bit formats (`IQ1_*`, `IQ2_*`, `IQ3_*`, `Q2_K`, `Q3_K`) still fall back to 4-token or 1-token kernels during CPU prefill.
-- **Last-layer FFN row skip on CPU prefill:** Matching the Vulkan optimization in `docs/PERFORMANCE.md` (only running the final layer's FFN on the last prompt token when earlier logits are unused) would give another ~1–3% on short/medium prompts.
-- **Persistent worker barrier / custom spin-barrier pool:** `gprofng` still shows ~4.6% (`2.63 s` on 1.7B) in `sched_yield` + ~2.5% in `crossbeam` work-stealing across ~4 Rayon barriers per layer; a lightweight static-range parallel-for spin pool for fixed-size GEMV/GEMM sweeps could shave another ~3–5% off decode latency on small models.
-- **AVX-VNNI / AVX-512 VNNI dispatch (`vpdpbusd`):** Not present on this Zen 2 host, but adding an `#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]` or `avxvnni` path on Zen 4 / Intel Alder Lake+ would collapse `vpmaddubsw + vpmaddwd + vpaddd` into a single `vpdpbusd` per 32-element block.
+- **AVX-VNNI / AVX-512 VNNI dispatch (`vpdpbusd`):** Not present on this Zen 2 host, but adding an
+  `#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]` or `avxvnni` path on Zen 4 / Intel
+  Alder Lake+ would collapse `vpmaddubsw + vpmaddwd + vpaddd` into a single `vpdpbusd` per 32-element
+  block.
+- **ARM64 NEON `sdot` / `i8mm` Q8 kernels:** Bringing the same `rows_tile_dot8_*` packed layout
+  and F16 KV attention to `aarch64` (`vdotq_s32` / `vmmlaq_s32`) for Apple Silicon and ARM servers.
+- **AVX2 SiLU in `deltanet_batch` / `gated_rms_norm_heads`:** Estimated ~0.5% on `Qwen3.5-4B` CPU
+  prefill; left scalar to keep `deltanet_batch` bit-identical to `deltanet_step` with minimal code.

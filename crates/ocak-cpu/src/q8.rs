@@ -90,7 +90,6 @@ pub struct Q8Batch {
 
 impl Q8Batch {
     pub fn quantize_from(&mut self, xs: &[f32], k: usize, n: usize, parallel: bool) {
-        use rayon::prelude::*;
         let nb = k / 32;
         let n_tiles = n.div_ceil(8);
         self.n_tokens = n;
@@ -165,17 +164,39 @@ impl Q8Batch {
         };
 
         if parallel && n_tiles >= 2 {
-            self.qs
-                .par_chunks_mut(tile_qs)
-                .zip(self.d.par_chunks_mut(tile_s))
-                .zip(self.dsum.par_chunks_mut(tile_s))
-                .zip(self.sum.par_chunks_mut(tile_s))
-                .zip(self.sum16_lo.par_chunks_mut(tile_s))
-                .zip(self.sum16_hi.par_chunks_mut(tile_s))
-                .enumerate()
-                .for_each(|(ti, (((((qs_t, d_t), dsum_t), sum_t), s16_lo_t), s16_hi_t))| {
-                    fill_tile(ti, qs_t, d_t, dsum_t, sum_t, s16_lo_t, s16_hi_t);
-                });
+            #[derive(Copy, Clone)]
+            struct SyncMut<T>(*mut T);
+            impl<T> SyncMut<T> {
+                #[inline(always)]
+                fn ptr(self) -> *mut T {
+                    self.0
+                }
+            }
+            // SAFETY: Each tile `ti` owns strictly disjoint slices `ti * tile_* .. (ti + 1) * tile_*`.
+            unsafe impl<T> Sync for SyncMut<T> {}
+            unsafe impl<T> Send for SyncMut<T> {}
+            let qs_p = SyncMut(self.qs.as_mut_ptr());
+            let d_p = SyncMut(self.d.as_mut_ptr());
+            let dsum_p = SyncMut(self.dsum.as_mut_ptr());
+            let sum_p = SyncMut(self.sum.as_mut_ptr());
+            let s16l_p = SyncMut(self.sum16_lo.as_mut_ptr());
+            let s16h_p = SyncMut(self.sum16_hi.as_mut_ptr());
+            crate::pool::parallel_for(n_tiles, |ti| {
+                let q0 = ti * tile_qs;
+                let s0 = ti * tile_s;
+                // SAFETY: Disjoint per-tile ranges inside allocated buffers of size `n_tiles * tile_*`.
+                unsafe {
+                    fill_tile(
+                        ti,
+                        std::slice::from_raw_parts_mut(qs_p.ptr().add(q0), tile_qs),
+                        std::slice::from_raw_parts_mut(d_p.ptr().add(s0), tile_s),
+                        std::slice::from_raw_parts_mut(dsum_p.ptr().add(s0), tile_s),
+                        std::slice::from_raw_parts_mut(sum_p.ptr().add(s0), tile_s),
+                        std::slice::from_raw_parts_mut(s16l_p.ptr().add(s0), tile_s),
+                        std::slice::from_raw_parts_mut(s16h_p.ptr().add(s0), tile_s),
+                    );
+                }
+            });
         } else {
             for ti in 0..n_tiles {
                 let q0 = ti * tile_qs;
@@ -353,6 +374,26 @@ mod avx2 {
         (sc.to_le_bytes(), m.to_le_bytes())
     }
 
+    /// Branchlessly unpack the 8 6-bit scales of a Q4_K / Q5_K superblock from 12 bytes.
+    #[inline(always)]
+    unsafe fn unpack_scales_only_k4(scales: *const u8) -> [u8; 8] {
+        let w0 = std::ptr::read_unaligned(scales as *const u32);
+        let w2 = std::ptr::read_unaligned(scales.add(8) as *const u32);
+        let sc_lo = w0 & 0x3F3F_3F3F;
+        let sc_hi = (w2 & 0x0F0F_0F0F) | ((w0 >> 2) & 0x3030_3030);
+        ((sc_lo as u64) | ((sc_hi as u64) << 32)).to_le_bytes()
+    }
+
+    /// Branchlessly unpack the 8 6-bit mins of a Q4_K / Q5_K superblock from 12 bytes.
+    #[inline(always)]
+    unsafe fn unpack_mins_k4(scales: *const u8) -> [u8; 8] {
+        let w1 = std::ptr::read_unaligned(scales.add(4) as *const u32);
+        let w2 = std::ptr::read_unaligned(scales.add(8) as *const u32);
+        let m_lo = w1 & 0x3F3F_3F3F;
+        let m_hi = ((w2 >> 4) & 0x0F0F_0F0F) | ((w1 >> 2) & 0x3030_3030);
+        ((m_lo as u64) | ((m_hi as u64) << 32)).to_le_bytes()
+    }
+
     /// Horizontally sum four 8×i32 vectors into `[hsum(v0), hsum(v1), hsum(v2), hsum(v3)]`
     /// using pure unpack + add (avoids slower `vphaddd` on Zen 2).
     #[inline]
@@ -362,6 +403,16 @@ mod avx2 {
         let s23 = _mm256_add_epi32(_mm256_unpacklo_epi32(v2, v3), _mm256_unpackhi_epi32(v2, v3));
         let s0123 = _mm256_add_epi32(_mm256_unpacklo_epi64(s01, s23), _mm256_unpackhi_epi64(s01, s23));
         _mm_add_epi32(_mm256_castsi256_si128(s0123), _mm256_extracti128_si256::<1>(s0123))
+    }
+
+    /// Half-reduced 4-vector sum `[low128(t0..3) | high128(t0..3)]` to be merged with a second
+    /// group of 4 via `permute2x128` + a single 256-bit `vpaddd`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn hsum4_half_epi32(v0: __m256i, v1: __m256i, v2: __m256i, v3: __m256i) -> __m256i {
+        let s01 = _mm256_add_epi32(_mm256_unpacklo_epi32(v0, v1), _mm256_unpackhi_epi32(v0, v1));
+        let s23 = _mm256_add_epi32(_mm256_unpacklo_epi32(v2, v3), _mm256_unpackhi_epi32(v2, v3));
+        _mm256_add_epi32(_mm256_unpacklo_epi64(s01, s23), _mm256_unpackhi_epi64(s01, s23))
     }
 
     /// u8 x i8 -> 8 x i32 partial sums.
@@ -777,9 +828,8 @@ mod avx2 {
     #[target_feature(enable = "avx2,fma,f16c")]
     pub unsafe fn dot_q2k(w: &[u8], a: &Q8Act) -> f32 {
         let m3 = _mm256_set1_epi8(3);
-        let ones = _mm256_set1_epi8(1);
-        let mut acc = _mm256_setzero_ps();
-        let mut macc = _mm256_setzero_ps();
+        let mut acc = 0.0f32;
+        let mut macc = 0.0f32;
         for (sb, blk) in w.chunks_exact(84).enumerate() {
             let scales = &blk[0..16];
             let (d, dmin) = h2(blk, 80);
@@ -792,15 +842,16 @@ mod avx2 {
                     let xv = ld(a.qs.as_ptr().add(bi * 32) as *const u8);
                     let (s0, s1) = (scales[2 * it], scales[2 * it + 1]);
                     let dsc = scale_pair((s0 & 0xF) as i16, (s1 & 0xF) as i16);
-                    let msc = scale_pair((s0 >> 4) as i16, (s1 >> 4) as i16);
-                    let dot = _mm256_madd_epi16(_mm256_maddubs_epi16(qv, xv), dsc);
-                    let sx = _mm256_madd_epi16(_mm256_maddubs_epi16(ones, xv), msc);
-                    acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dot), _mm256_set1_ps(d * a.d[bi]), acc);
-                    macc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sx), _mm256_set1_ps(dmin * a.d[bi]), macc);
+                    let dot = hsum_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(qv, xv), dsc)) as f32;
+                    let [a0, a1] = a.sum16[bi];
+                    let ms = ((s0 >> 4) as i32 * a0 + (s1 >> 4) as i32 * a1) as f32;
+                    let ad = a.d[bi];
+                    acc = dot.mul_add(d * ad, acc);
+                    macc = ms.mul_add(dmin * ad, macc);
                 }
             }
         }
-        hsum_ps(acc) - hsum_ps(macc)
+        acc - macc
     }
 
     #[target_feature(enable = "avx2,fma,f16c")]
@@ -809,7 +860,7 @@ mod avx2 {
         const KM2: u32 = 0x0f0f0f0f;
         let m3 = _mm256_set1_epi8(3);
         let four = _mm256_set1_epi8(4);
-        let mut acc = _mm256_setzero_ps();
+        let mut acc = 0.0f32;
         for (sb, blk) in w.chunks_exact(110).enumerate() {
             let hm = ld(blk.as_ptr());
             let mut aux = [
@@ -843,12 +894,12 @@ mod avx2 {
                     let xv = ld(a.qs.as_ptr().add(bi * 32) as *const u8);
                     let p16 = _mm256_maddubs_epi16(_mm256_sign_epi8(wv, wv), _mm256_sign_epi8(xv, wv));
                     let sv = scale_pair(scales[2 * it], scales[2 * it + 1]);
-                    let p = _mm256_cvtepi32_ps(_mm256_madd_epi16(p16, sv));
-                    acc = _mm256_fmadd_ps(p, _mm256_set1_ps(d * a.d[bi]), acc);
+                    let p = hsum_epi32(_mm256_madd_epi16(p16, sv)) as f32;
+                    acc = p.mul_add(d * a.d[bi], acc);
                 }
             }
         }
-        hsum_ps(acc)
+        acc
     }
 
     /// 32 sign bits (bit e = element e) -> 32 bytes of +1 / -1.
@@ -2233,13 +2284,13 @@ mod avx2 {
         let p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(w, ld(xq.add(32))), ones);
         let p2 = _mm256_madd_epi16(_mm256_maddubs_epi16(w, ld(xq.add(64))), ones);
         let p3 = _mm256_madd_epi16(_mm256_maddubs_epi16(w, ld(xq.add(96))), ones);
-        let lo = hsum4_epi32(p0, p1, p2, p3);
+        let lo = hsum4_half_epi32(p0, p1, p2, p3);
         let p4 = _mm256_madd_epi16(_mm256_maddubs_epi16(w, ld(xq.add(128))), ones);
         let p5 = _mm256_madd_epi16(_mm256_maddubs_epi16(w, ld(xq.add(160))), ones);
         let p6 = _mm256_madd_epi16(_mm256_maddubs_epi16(w, ld(xq.add(192))), ones);
         let p7 = _mm256_madd_epi16(_mm256_maddubs_epi16(w, ld(xq.add(224))), ones);
-        let hi = hsum4_epi32(p4, p5, p6, p7);
-        _mm256_set_m128i(hi, lo)
+        let hi = hsum4_half_epi32(p4, p5, p6, p7);
+        _mm256_add_epi32(_mm256_permute2x128_si256::<0x20>(lo, hi), _mm256_permute2x128_si256::<0x31>(lo, hi))
     }
 
     #[inline]
@@ -2249,13 +2300,13 @@ mod avx2 {
         let p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(wa, _mm256_sign_epi8(ld(xq.add(32)), wv)), ones);
         let p2 = _mm256_madd_epi16(_mm256_maddubs_epi16(wa, _mm256_sign_epi8(ld(xq.add(64)), wv)), ones);
         let p3 = _mm256_madd_epi16(_mm256_maddubs_epi16(wa, _mm256_sign_epi8(ld(xq.add(96)), wv)), ones);
-        let lo = hsum4_epi32(p0, p1, p2, p3);
+        let lo = hsum4_half_epi32(p0, p1, p2, p3);
         let p4 = _mm256_madd_epi16(_mm256_maddubs_epi16(wa, _mm256_sign_epi8(ld(xq.add(128)), wv)), ones);
         let p5 = _mm256_madd_epi16(_mm256_maddubs_epi16(wa, _mm256_sign_epi8(ld(xq.add(160)), wv)), ones);
         let p6 = _mm256_madd_epi16(_mm256_maddubs_epi16(wa, _mm256_sign_epi8(ld(xq.add(192)), wv)), ones);
         let p7 = _mm256_madd_epi16(_mm256_maddubs_epi16(wa, _mm256_sign_epi8(ld(xq.add(224)), wv)), ones);
-        let hi = hsum4_epi32(p4, p5, p6, p7);
-        _mm256_set_m128i(hi, lo)
+        let hi = hsum4_half_epi32(p4, p5, p6, p7);
+        _mm256_add_epi32(_mm256_permute2x128_si256::<0x20>(lo, hi), _mm256_permute2x128_si256::<0x31>(lo, hi))
     }
 
     #[target_feature(enable = "avx2,fma,f16c")]
@@ -2272,35 +2323,45 @@ mod avx2 {
         let mask = _mm256_set1_epi8(0x0F);
         let ones = _mm256_set1_epi16(1);
         for (r, dst) in out[..n_rows].iter_mut().enumerate() {
-            let mut wp = w.add(r * rb);
+            let row_w = w.add(r * rb);
+            // Pass 1: dot products only — keeps `dmin`/`m`/`dsum`/`minacc` completely out of the
+            // hot inner loop, eliminating 256-byte `dsum` stack copies and YMM spills per superblock.
+            let mut wp = row_w;
             let mut acc = _mm256_setzero_ps();
-            let mut minacc = _mm256_setzero_ps();
             let mut xq = qs;
             let mut dp = ad;
-            let mut dsp = dsum;
             for _ in 0..n_sb {
-                let (d, dmin) = h2_ptr(wp);
-                let (sc, m) = unpack_scales_k4(wp.add(4));
-                let mut msb = _mm256_setzero_ps();
-                for j in 0..8 {
-                    msb = _mm256_fmadd_ps(_mm256_set1_ps(m[j] as f32), _mm256_loadu_ps(dsp.add(j * 8)), msb);
-                }
-                minacc = _mm256_fmadd_ps(_mm256_set1_ps(dmin), msb, minacc);
+                let d = f16_bits(std::ptr::read_unaligned(wp as *const u16));
+                let sc = unpack_scales_only_k4(wp.add(4));
                 for g in 0..4 {
-                    let q = ld(wp.add(16 + g * 32));
-                    let lo = _mm256_and_si256(q, mask);
-                    let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(q), mask);
+                    let qp = wp.add(16 + g * 32);
+                    let lo = _mm256_and_si256(ld(qp), mask);
                     let f_lo = _mm256_cvtepi32_ps(dot8_u8_block(lo, xq, ones));
                     let k0 = _mm256_mul_ps(_mm256_set1_ps(d * sc[2 * g] as f32), _mm256_loadu_ps(dp));
                     acc = _mm256_fmadd_ps(f_lo, k0, acc);
+                    let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(ld(qp)), mask);
                     let f_hi = _mm256_cvtepi32_ps(dot8_u8_block(hi, xq.add(256), ones));
                     let k1 = _mm256_mul_ps(_mm256_set1_ps(d * sc[2 * g + 1] as f32), _mm256_loadu_ps(dp.add(8)));
                     acc = _mm256_fmadd_ps(f_hi, k1, acc);
                     xq = xq.add(512);
                     dp = dp.add(16);
                 }
-                dsp = dsp.add(64);
                 wp = wp.add(144);
+            }
+            // Pass 2: L1-hot `minacc` accumulation (only 4 YMM regs, zero spills, bit-identical to `dot_q4k`).
+            let mut wp_m = row_w;
+            let mut dsp = dsum;
+            let mut minacc = _mm256_setzero_ps();
+            for _ in 0..n_sb {
+                let dmin = f16_bits(std::ptr::read_unaligned(wp_m.add(2) as *const u16));
+                let m = unpack_mins_k4(wp_m.add(4));
+                let mut msb = _mm256_setzero_ps();
+                for j in 0..8 {
+                    msb = _mm256_fmadd_ps(_mm256_set1_ps(m[j] as f32), _mm256_loadu_ps(dsp.add(j * 8)), msb);
+                }
+                minacc = _mm256_fmadd_ps(_mm256_set1_ps(dmin), msb, minacc);
+                dsp = dsp.add(64);
+                wp_m = wp_m.add(144);
             }
             _mm256_storeu_ps(dst.as_mut_ptr(), _mm256_sub_ps(acc, minacc));
         }
@@ -2321,39 +2382,58 @@ mod avx2 {
         let sixteen = _mm256_set1_epi8(16);
         let ones = _mm256_set1_epi16(1);
         for (r, dst) in out[..n_rows].iter_mut().enumerate() {
-            let mut wp = w.add(r * rb);
+            let row_w = w.add(r * rb);
+            let mut wp = row_w;
             let mut acc = _mm256_setzero_ps();
-            let mut minacc = _mm256_setzero_ps();
             let mut xq = qs;
             let mut dp = ad;
-            let mut dsp = dsum;
             for _ in 0..n_sb {
-                let (d, dmin) = h2_ptr(wp);
-                let (sc, m) = unpack_scales_k4(wp.add(4));
-                let mut msb = _mm256_setzero_ps();
-                for j in 0..8 {
-                    msb = _mm256_fmadd_ps(_mm256_set1_ps(m[j] as f32), _mm256_loadu_ps(dsp.add(j * 8)), msb);
-                }
-                minacc = _mm256_fmadd_ps(_mm256_set1_ps(dmin), msb, minacc);
-                let mut qh_cur = ld(wp.add(16));
+                let d = f16_bits(std::ptr::read_unaligned(wp as *const u16));
+                let sc = unpack_scales_only_k4(wp.add(4));
+                let qhp = wp.add(16);
                 for g in 0..4 {
-                    let q = ld(wp.add(48 + g * 32));
-                    let h1 = _mm256_and_si256(_mm256_slli_epi16::<4>(qh_cur), sixteen);
-                    let h2 = _mm256_and_si256(_mm256_slli_epi16::<3>(qh_cur), sixteen);
-                    qh_cur = _mm256_srli_epi16::<2>(qh_cur);
-                    let lo = _mm256_or_si256(_mm256_and_si256(q, mask), h1);
-                    let hi = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16::<4>(q), mask), h2);
+                    let qp = wp.add(48 + g * 32);
+                    let qh = ld(qhp);
+                    let h1 = match g {
+                        0 => _mm256_and_si256(_mm256_slli_epi16::<4>(qh), sixteen),
+                        1 => _mm256_and_si256(_mm256_slli_epi16::<2>(qh), sixteen),
+                        2 => _mm256_and_si256(qh, sixteen),
+                        _ => _mm256_and_si256(_mm256_srli_epi16::<2>(qh), sixteen),
+                    };
+                    let lo = _mm256_or_si256(_mm256_and_si256(ld(qp), mask), h1);
                     let f_lo = _mm256_cvtepi32_ps(dot8_u8_block(lo, xq, ones));
                     let k0 = _mm256_mul_ps(_mm256_set1_ps(d * sc[2 * g] as f32), _mm256_loadu_ps(dp));
                     acc = _mm256_fmadd_ps(f_lo, k0, acc);
+
+                    let qh = ld(qhp);
+                    let h2 = match g {
+                        0 => _mm256_and_si256(_mm256_slli_epi16::<3>(qh), sixteen),
+                        1 => _mm256_and_si256(_mm256_slli_epi16::<1>(qh), sixteen),
+                        2 => _mm256_and_si256(_mm256_srli_epi16::<1>(qh), sixteen),
+                        _ => _mm256_and_si256(_mm256_srli_epi16::<3>(qh), sixteen),
+                    };
+                    let hi = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16::<4>(ld(qp)), mask), h2);
                     let f_hi = _mm256_cvtepi32_ps(dot8_u8_block(hi, xq.add(256), ones));
                     let k1 = _mm256_mul_ps(_mm256_set1_ps(d * sc[2 * g + 1] as f32), _mm256_loadu_ps(dp.add(8)));
                     acc = _mm256_fmadd_ps(f_hi, k1, acc);
                     xq = xq.add(512);
                     dp = dp.add(16);
                 }
-                dsp = dsp.add(64);
                 wp = wp.add(176);
+            }
+            let mut wp_m = row_w;
+            let mut dsp = dsum;
+            let mut minacc = _mm256_setzero_ps();
+            for _ in 0..n_sb {
+                let dmin = f16_bits(std::ptr::read_unaligned(wp_m.add(2) as *const u16));
+                let m = unpack_mins_k4(wp_m.add(4));
+                let mut msb = _mm256_setzero_ps();
+                for j in 0..8 {
+                    msb = _mm256_fmadd_ps(_mm256_set1_ps(m[j] as f32), _mm256_loadu_ps(dsp.add(j * 8)), msb);
+                }
+                minacc = _mm256_fmadd_ps(_mm256_set1_ps(dmin), msb, minacc);
+                dsp = dsp.add(64);
+                wp_m = wp_m.add(176);
             }
             _mm256_storeu_ps(dst.as_mut_ptr(), _mm256_sub_ps(acc, minacc));
         }
@@ -2386,23 +2466,26 @@ mod avx2 {
                 let dv = _mm256_set1_ps(d);
                 let sc = wp.add(192);
                 for n in 0..2 {
-                    let ql0 = ld(wp.add(64 * n));
-                    let ql1 = ld(wp.add(64 * n + 32));
-                    let qh = ld(wp.add(128 + 32 * n));
+                    let ql0p = wp.add(64 * n);
+                    let ql1p = wp.add(64 * n + 32);
+                    let qhp = wp.add(128 + 32 * n);
                     for j in 0..4 {
                         let qj = match j {
-                            0 => _mm256_or_si256(_mm256_and_si256(ql0, m4), _mm256_slli_epi16::<4>(_mm256_and_si256(qh, m3))),
+                            0 => _mm256_or_si256(
+                                _mm256_and_si256(ld(ql0p), m4),
+                                _mm256_slli_epi16::<4>(_mm256_and_si256(ld(qhp), m3)),
+                            ),
                             1 => _mm256_or_si256(
-                                _mm256_and_si256(ql1, m4),
-                                _mm256_slli_epi16::<4>(_mm256_and_si256(_mm256_srli_epi16::<2>(qh), m3)),
+                                _mm256_and_si256(ld(ql1p), m4),
+                                _mm256_slli_epi16::<4>(_mm256_and_si256(_mm256_srli_epi16::<2>(ld(qhp)), m3)),
                             ),
                             2 => _mm256_or_si256(
-                                _mm256_and_si256(_mm256_srli_epi16::<4>(ql0), m4),
-                                _mm256_slli_epi16::<4>(_mm256_and_si256(_mm256_srli_epi16::<4>(qh), m3)),
+                                _mm256_and_si256(_mm256_srli_epi16::<4>(ld(ql0p)), m4),
+                                _mm256_slli_epi16::<4>(_mm256_and_si256(_mm256_srli_epi16::<4>(ld(qhp)), m3)),
                             ),
                             _ => _mm256_or_si256(
-                                _mm256_and_si256(_mm256_srli_epi16::<4>(ql1), m4),
-                                _mm256_slli_epi16::<4>(_mm256_and_si256(_mm256_srli_epi16::<6>(qh), m3)),
+                                _mm256_and_si256(_mm256_srli_epi16::<4>(ld(ql1p)), m4),
+                                _mm256_slli_epi16::<4>(_mm256_and_si256(_mm256_srli_epi16::<6>(ld(qhp)), m3)),
                             ),
                         };
                         let s0 = *sc.add(8 * n + 2 * j) as i8 as i32;
@@ -2591,6 +2674,301 @@ mod avx2 {
             _mm256_storeu_ps(dst.as_mut_ptr(), acc);
         }
     }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn dot8_grid_block(g: __m256i, sg: __m256i, sc: __m256i, xq: *const u8) -> __m256i {
+        let p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(g, _mm256_sign_epi8(ld(xq), sg)), sc);
+        let p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(g, _mm256_sign_epi8(ld(xq.add(32)), sg)), sc);
+        let p2 = _mm256_madd_epi16(_mm256_maddubs_epi16(g, _mm256_sign_epi8(ld(xq.add(64)), sg)), sc);
+        let p3 = _mm256_madd_epi16(_mm256_maddubs_epi16(g, _mm256_sign_epi8(ld(xq.add(96)), sg)), sc);
+        let lo = hsum4_half_epi32(p0, p1, p2, p3);
+        let p4 = _mm256_madd_epi16(_mm256_maddubs_epi16(g, _mm256_sign_epi8(ld(xq.add(128)), sg)), sc);
+        let p5 = _mm256_madd_epi16(_mm256_maddubs_epi16(g, _mm256_sign_epi8(ld(xq.add(160)), sg)), sc);
+        let p6 = _mm256_madd_epi16(_mm256_maddubs_epi16(g, _mm256_sign_epi8(ld(xq.add(192)), sg)), sc);
+        let p7 = _mm256_madd_epi16(_mm256_maddubs_epi16(g, _mm256_sign_epi8(ld(xq.add(224)), sg)), sc);
+        let hi = hsum4_half_epi32(p4, p5, p6, p7);
+        _mm256_add_epi32(_mm256_permute2x128_si256::<0x20>(lo, hi), _mm256_permute2x128_si256::<0x31>(lo, hi))
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn rows_tile_dot8_q2k(
+        w: *const u8,
+        rb: usize,
+        n_rows: usize,
+        qs: *const u8,
+        ad: *const f32,
+        s16_lo: *const i32,
+        s16_hi: *const i32,
+        out: &mut [[f32; 8]],
+    ) {
+        let n_sb = rb / 84;
+        let m3 = _mm256_set1_epi8(3);
+        for (r, dst) in out[..n_rows].iter_mut().enumerate() {
+            let mut wp = w.add(r * rb);
+            let mut acc = _mm256_setzero_ps();
+            let mut macc = _mm256_setzero_ps();
+            let mut xq = qs;
+            let mut dp = ad;
+            let mut slp = s16_lo;
+            let mut shp = s16_hi;
+            for _ in 0..n_sb {
+                let (d, dmin) = h2_ptr(wp.add(80));
+                let dv = _mm256_set1_ps(d);
+                let dmv = _mm256_set1_ps(dmin);
+                for half in 0..2 {
+                    let qp = wp.add(16 + half * 32);
+                    for j in 0..4 {
+                        let it = half * 4 + j;
+                        let q = ld(qp);
+                        let qv = match j {
+                            0 => _mm256_and_si256(q, m3),
+                            1 => _mm256_and_si256(_mm256_srli_epi16::<2>(q), m3),
+                            2 => _mm256_and_si256(_mm256_srli_epi16::<4>(q), m3),
+                            _ => _mm256_and_si256(_mm256_srli_epi16::<6>(q), m3),
+                        };
+                        let s0 = *wp.add(2 * it);
+                        let s1 = *wp.add(2 * it + 1);
+                        let dsc = scale_pair((s0 & 0xF) as i16, (s1 & 0xF) as i16);
+                        let f8 = _mm256_cvtepi32_ps(dot8_u8_block(qv, xq, dsc));
+                        let adv = _mm256_loadu_ps(dp);
+                        acc = _mm256_fmadd_ps(f8, _mm256_mul_ps(dv, adv), acc);
+                        let m0 = _mm256_mullo_epi32(_mm256_set1_epi32((s0 >> 4) as i32), _mm256_loadu_si256(slp as *const __m256i));
+                        let m1 = _mm256_mullo_epi32(_mm256_set1_epi32((s1 >> 4) as i32), _mm256_loadu_si256(shp as *const __m256i));
+                        let ms = _mm256_cvtepi32_ps(_mm256_add_epi32(m0, m1));
+                        macc = _mm256_fmadd_ps(ms, _mm256_mul_ps(dmv, adv), macc);
+                        xq = xq.add(256);
+                        dp = dp.add(8);
+                        slp = slp.add(8);
+                        shp = shp.add(8);
+                    }
+                }
+                wp = wp.add(84);
+            }
+            _mm256_storeu_ps(dst.as_mut_ptr(), _mm256_sub_ps(acc, macc));
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn rows_tile_dot8_q3k(w: *const u8, rb: usize, n_rows: usize, qs: *const u8, ad: *const f32, out: &mut [[f32; 8]]) {
+        const KM1: u32 = 0x0303_0303;
+        const KM2: u32 = 0x0F0F_0F0F;
+        let n_sb = rb / 110;
+        let m3 = _mm256_set1_epi8(3);
+        let four = _mm256_set1_epi8(4);
+        for (r, dst) in out[..n_rows].iter_mut().enumerate() {
+            let mut wp = w.add(r * rb);
+            let mut acc = _mm256_setzero_ps();
+            let mut xq = qs;
+            let mut dp = ad;
+            for _ in 0..n_sb {
+                let mut aux = [
+                    std::ptr::read_unaligned(wp.add(96) as *const u32),
+                    std::ptr::read_unaligned(wp.add(100) as *const u32),
+                    std::ptr::read_unaligned(wp.add(104) as *const u32),
+                    0u32,
+                ];
+                let tmp = aux[2];
+                aux[2] = ((aux[0] >> 4) & KM2) | (((tmp >> 4) & KM1) << 4);
+                aux[3] = ((aux[1] >> 4) & KM2) | (((tmp >> 6) & KM1) << 4);
+                aux[0] = (aux[0] & KM2) | ((tmp & KM1) << 4);
+                aux[1] = (aux[1] & KM2) | (((tmp >> 2) & KM1) << 4);
+                let mut scales = [0i16; 16];
+                for k in 0..4 {
+                    let bytes = aux[k].to_le_bytes();
+                    for j in 0..4 {
+                        scales[k * 4 + j] = bytes[j] as i8 as i16 - 32;
+                    }
+                }
+                let dv = _mm256_set1_ps(f16_bits(std::ptr::read_unaligned(wp.add(108) as *const u16)));
+                for half in 0..2 {
+                    let qp = wp.add(32 + half * 32);
+                    for j in 0..4 {
+                        let it = half * 4 + j;
+                        let bit = _mm256_set1_epi8((1u8 << it) as i8);
+                        let hset = _mm256_cmpeq_epi8(_mm256_and_si256(ld(wp), bit), bit);
+                        let q = ld(qp);
+                        let q2 = match j {
+                            0 => _mm256_and_si256(q, m3),
+                            1 => _mm256_and_si256(_mm256_srli_epi16::<2>(q), m3),
+                            2 => _mm256_and_si256(_mm256_srli_epi16::<4>(q), m3),
+                            _ => _mm256_and_si256(_mm256_srli_epi16::<6>(q), m3),
+                        };
+                        let wv = _mm256_sub_epi8(q2, _mm256_andnot_si256(hset, four));
+                        let wa = _mm256_sign_epi8(wv, wv);
+                        let sv = scale_pair(scales[2 * it], scales[2 * it + 1]);
+                        let f8 = _mm256_cvtepi32_ps(dot8_grid_block(wa, wv, sv, xq));
+                        acc = _mm256_fmadd_ps(f8, _mm256_mul_ps(dv, _mm256_loadu_ps(dp)), acc);
+                        xq = xq.add(256);
+                        dp = dp.add(8);
+                    }
+                }
+                wp = wp.add(110);
+            }
+            _mm256_storeu_ps(dst.as_mut_ptr(), acc);
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn rows_tile_dot8_iq2xs(w: *const u8, rb: usize, n_rows: usize, qs: *const u8, ad: *const f32, out: &mut [[f32; 8]]) {
+        use ocak_gguf::iq_tables::{IQ2XS_GRID, KSIGNS_IQ2XS};
+        let grid: &[u64; 512] = &IQ2XS_GRID;
+        let ks: &[u8; 128] = &KSIGNS_IQ2XS;
+        let n_sb = rb / 74;
+        for (r, dst) in out[..n_rows].iter_mut().enumerate() {
+            let mut wp = w.add(r * rb);
+            let mut acc = _mm256_setzero_ps();
+            let mut xq = qs;
+            let mut dp = ad;
+            for _ in 0..n_sb {
+                let dv = _mm256_set1_ps(f16_bits(std::ptr::read_unaligned(wp as *const u16)) * 0.125);
+                let scales = wp.add(66);
+                for ib in 0..8 {
+                    let qp = wp.add(2 + 8 * ib);
+                    let q0 = std::ptr::read_unaligned(qp as *const u16) as u32;
+                    let q1 = std::ptr::read_unaligned(qp.add(2) as *const u16) as u32;
+                    let q2 = std::ptr::read_unaligned(qp.add(4) as *const u16) as u32;
+                    let q3 = std::ptr::read_unaligned(qp.add(6) as *const u16) as u32;
+                    let g = [
+                        grid[(q0 & 511) as usize],
+                        grid[(q1 & 511) as usize],
+                        grid[(q2 & 511) as usize],
+                        grid[(q3 & 511) as usize],
+                    ];
+                    let sg = signs_pm1(sign_u32(ks, [q0 >> 9, q1 >> 9, q2 >> 9, q3 >> 9]));
+                    let sb_sc = *scales.add(ib);
+                    let sc = scale_pair((1 + 2 * (sb_sc & 0xF)) as i16, (1 + 2 * (sb_sc >> 4)) as i16);
+                    let f8 = _mm256_cvtepi32_ps(dot8_grid_block(ld_u64x4(&g), sg, sc, xq));
+                    acc = _mm256_fmadd_ps(f8, _mm256_mul_ps(dv, _mm256_loadu_ps(dp)), acc);
+                    xq = xq.add(256);
+                    dp = dp.add(8);
+                }
+                wp = wp.add(74);
+            }
+            _mm256_storeu_ps(dst.as_mut_ptr(), acc);
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn rows_tile_dot8_iq2s(w: *const u8, rb: usize, n_rows: usize, qs: *const u8, ad: *const f32, out: &mut [[f32; 8]]) {
+        use ocak_gguf::iq_tables::IQ2S_GRID;
+        let grid: &[u64; 1024] = &IQ2S_GRID;
+        let n_sb = rb / 82;
+        for (r, dst) in out[..n_rows].iter_mut().enumerate() {
+            let mut wp = w.add(r * rb);
+            let mut acc = _mm256_setzero_ps();
+            let mut xq = qs;
+            let mut dp = ad;
+            for _ in 0..n_sb {
+                let dv = _mm256_set1_ps(f16_bits(std::ptr::read_unaligned(wp as *const u16)) * 0.125);
+                let qsp = wp.add(2);
+                let sgp = wp.add(34);
+                let qhp = wp.add(66);
+                let scp = wp.add(74);
+                for ib in 0..8 {
+                    let qh = *qhp.add(ib) as usize;
+                    let g = [
+                        grid[(*qsp.add(ib * 4) as usize) | ((qh << 8) & 0x300)],
+                        grid[(*qsp.add(ib * 4 + 1) as usize) | ((qh << 6) & 0x300)],
+                        grid[(*qsp.add(ib * 4 + 2) as usize) | ((qh << 4) & 0x300)],
+                        grid[(*qsp.add(ib * 4 + 3) as usize) | ((qh << 2) & 0x300)],
+                    ];
+                    let sg = signs_pm1(std::ptr::read_unaligned(sgp.add(ib * 4) as *const u32));
+                    let sb_sc = *scp.add(ib);
+                    let sc = scale_pair((1 + 2 * (sb_sc & 0xF)) as i16, (1 + 2 * (sb_sc >> 4)) as i16);
+                    let f8 = _mm256_cvtepi32_ps(dot8_grid_block(ld_u64x4(&g), sg, sc, xq));
+                    acc = _mm256_fmadd_ps(f8, _mm256_mul_ps(dv, _mm256_loadu_ps(dp)), acc);
+                    xq = xq.add(256);
+                    dp = dp.add(8);
+                }
+                wp = wp.add(82);
+            }
+            _mm256_storeu_ps(dst.as_mut_ptr(), acc);
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn rows_tile_dot8_iq3xxs(w: *const u8, rb: usize, n_rows: usize, qs: *const u8, ad: *const f32, out: &mut [[f32; 8]]) {
+        use ocak_gguf::iq_tables::{IQ3XXS_GRID, KSIGNS_IQ2XS};
+        let grid: &[u32; 256] = &IQ3XXS_GRID;
+        let ks: &[u8; 128] = &KSIGNS_IQ2XS;
+        let n_sb = rb / 98;
+        for (r, dst) in out[..n_rows].iter_mut().enumerate() {
+            let mut wp = w.add(r * rb);
+            let mut acc = _mm256_setzero_ps();
+            let mut xq = qs;
+            let mut dp = ad;
+            for _ in 0..n_sb {
+                let dv = _mm256_set1_ps(f16_bits(std::ptr::read_unaligned(wp as *const u16)) * 0.25);
+                for ib in 0..8 {
+                    let aux = std::ptr::read_unaligned(wp.add(66 + ib * 4) as *const u32);
+                    let qsp = wp.add(2 + ib * 8);
+                    let g = [
+                        grid[*qsp as usize],
+                        grid[*qsp.add(1) as usize],
+                        grid[*qsp.add(2) as usize],
+                        grid[*qsp.add(3) as usize],
+                        grid[*qsp.add(4) as usize],
+                        grid[*qsp.add(5) as usize],
+                        grid[*qsp.add(6) as usize],
+                        grid[*qsp.add(7) as usize],
+                    ];
+                    let sg = signs_pm1(sign_u32(ks, [aux & 127, (aux >> 7) & 127, (aux >> 14) & 127, (aux >> 21) & 127]));
+                    let s = (1 + 2 * (aux >> 28)) as i16;
+                    let f8 = _mm256_cvtepi32_ps(dot8_grid_block(ld_u32x8(&g), sg, scale_pair(s, s), xq));
+                    acc = _mm256_fmadd_ps(f8, _mm256_mul_ps(dv, _mm256_loadu_ps(dp)), acc);
+                    xq = xq.add(256);
+                    dp = dp.add(8);
+                }
+                wp = wp.add(98);
+            }
+            _mm256_storeu_ps(dst.as_mut_ptr(), acc);
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn rows_tile_dot8_iq3s(w: *const u8, rb: usize, n_rows: usize, qs: *const u8, ad: *const f32, out: &mut [[f32; 8]]) {
+        use ocak_gguf::iq_tables::IQ3S_GRID;
+        let grid: &[u32; 512] = &IQ3S_GRID;
+        let n_sb = rb / 110;
+        for (r, dst) in out[..n_rows].iter_mut().enumerate() {
+            let mut wp = w.add(r * rb);
+            let mut acc = _mm256_setzero_ps();
+            let mut xq = qs;
+            let mut dp = ad;
+            for _ in 0..n_sb {
+                let dv = _mm256_set1_ps(f16_bits(std::ptr::read_unaligned(wp as *const u16)));
+                for ib in 0..8 {
+                    let qsp = wp.add(2 + ib * 8);
+                    let qh = *wp.add(66 + ib) as usize;
+                    let g = [
+                        grid[(*qsp as usize) | ((qh << 8) & 256)],
+                        grid[(*qsp.add(1) as usize) | ((qh << 7) & 256)],
+                        grid[(*qsp.add(2) as usize) | ((qh << 6) & 256)],
+                        grid[(*qsp.add(3) as usize) | ((qh << 5) & 256)],
+                        grid[(*qsp.add(4) as usize) | ((qh << 4) & 256)],
+                        grid[(*qsp.add(5) as usize) | ((qh << 3) & 256)],
+                        grid[(*qsp.add(6) as usize) | ((qh << 2) & 256)],
+                        grid[(*qsp.add(7) as usize) | ((qh << 1) & 256)],
+                    ];
+                    let sg = signs_pm1(std::ptr::read_unaligned(wp.add(74 + ib * 4) as *const u32));
+                    let nib = if ib % 2 == 0 {
+                        *wp.add(106 + ib / 2) & 0xF
+                    } else {
+                        *wp.add(106 + ib / 2) >> 4
+                    };
+                    let s = (1 + 2 * nib) as i16;
+                    let f8 = _mm256_cvtepi32_ps(dot8_grid_block(ld_u32x8(&g), sg, scale_pair(s, s), xq));
+                    acc = _mm256_fmadd_ps(f8, _mm256_mul_ps(dv, _mm256_loadu_ps(dp)), acc);
+                    xq = xq.add(256);
+                    dp = dp.add(8);
+                }
+                wp = wp.add(110);
+            }
+            _mm256_storeu_ps(dst.as_mut_ptr(), acc);
+        }
+    }
 }
 
 /// True when `rows_tile_dot8_q8` has a packed 8-token `Q8Batch` kernel for `ty`.
@@ -2601,8 +2979,14 @@ pub fn has_dot8(ty: GgmlType) -> bool {
             GgmlType::Q4K
                 | GgmlType::Q5K
                 | GgmlType::Q6K
+                | GgmlType::Q2K
+                | GgmlType::Q3K
                 | GgmlType::IQ4XS
                 | GgmlType::IQ4NL
+                | GgmlType::IQ2XS
+                | GgmlType::IQ2S
+                | GgmlType::IQ3XXS
+                | GgmlType::IQ3S
                 | GgmlType::Q8_0
                 | GgmlType::Q4_0
                 | GgmlType::Q5_0
@@ -2627,8 +3011,14 @@ pub fn rows_tile_dot8_q8(ty: GgmlType, w: &[u8], rb: usize, n_rows: usize, batch
             GgmlType::Q4K => avx2::rows_tile_dot8_q4k(w.as_ptr(), rb, n_rows, qs, ad, dsum, out),
             GgmlType::Q5K => avx2::rows_tile_dot8_q5k(w.as_ptr(), rb, n_rows, qs, ad, dsum, out),
             GgmlType::Q6K => avx2::rows_tile_dot8_q6k(w.as_ptr(), rb, n_rows, qs, ad, s16_lo, s16_hi, out),
+            GgmlType::Q2K => avx2::rows_tile_dot8_q2k(w.as_ptr(), rb, n_rows, qs, ad, s16_lo, s16_hi, out),
+            GgmlType::Q3K => avx2::rows_tile_dot8_q3k(w.as_ptr(), rb, n_rows, qs, ad, out),
             GgmlType::IQ4XS => avx2::rows_tile_dot8_iq4xs(w.as_ptr(), rb, n_rows, qs, ad, out),
             GgmlType::IQ4NL => avx2::rows_tile_dot8_iq4nl(w.as_ptr(), rb, n_rows, qs, ad, out),
+            GgmlType::IQ2XS => avx2::rows_tile_dot8_iq2xs(w.as_ptr(), rb, n_rows, qs, ad, out),
+            GgmlType::IQ2S => avx2::rows_tile_dot8_iq2s(w.as_ptr(), rb, n_rows, qs, ad, out),
+            GgmlType::IQ3XXS => avx2::rows_tile_dot8_iq3xxs(w.as_ptr(), rb, n_rows, qs, ad, out),
+            GgmlType::IQ3S => avx2::rows_tile_dot8_iq3s(w.as_ptr(), rb, n_rows, qs, ad, out),
             GgmlType::Q8_0 => avx2::rows_tile_dot8_q8_0(w.as_ptr(), rb, n_rows, qs, ad, out),
             GgmlType::Q4_0 => avx2::rows_tile_dot8_q4_0(w.as_ptr(), rb, n_rows, qs, ad, asum, out),
             GgmlType::Q5_0 => avx2::rows_tile_dot8_q5_0(w.as_ptr(), rb, n_rows, qs, ad, asum, out),

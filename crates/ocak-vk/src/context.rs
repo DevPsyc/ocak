@@ -169,20 +169,25 @@ pub(crate) fn attn_gqa_hpw() -> u32 {
 }
 
 /// Tokens per GQA split-K workgroup: about 40 splits per context, at least 32 tokens
-/// (OCAK_ATTN_GQA_CHUNK overrides the minimum). Shorter chunks lengthen nothing but the fixed
+/// (OCAK_ATTN_GQA_CHUNK overrides the minimum). On AMD APUs (2-16 CUs), default to at least
+/// 128 tokens and ~12 splits so decode does not flood a few CUs with hundreds of tiny
+/// workgroups and a deep merge pass. Shorter chunks lengthen nothing but the fixed
 /// per-workgroup cost (loading the group's queries, combining partial states) and the merge,
 /// whose cost grows with the split count; longer ones lengthen each wave's dependent per-token
-/// chain. Measured on minicpm5 / Qwen3.5 at 512-1900 tokens.
-pub(crate) fn attn_gqa_chunk(n_t: u32) -> u32 {
-    static C: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let c = *C.get_or_init(|| {
+/// chain. Measured on minicpm5 / Qwen3.5 at 512-1900 tokens and Renoir APU at 512-2048 tokens.
+pub(crate) fn attn_gqa_chunk(n_t: u32, amd_apu: bool) -> u32 {
+    static OVERRIDE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let over = *OVERRIDE.get_or_init(|| {
         std::env::var("OCAK_ATTN_GQA_CHUNK")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(32)
-            .max(4)
+            .map(|v: u32| v.max(4))
     });
-    c.max(n_t.div_ceil(40))
+    if let Some(c) = over {
+        return c.max(n_t.div_ceil(40));
+    }
+    let (min_chunk, target_splits) = if amd_apu { (128, 12) } else { (32, 40) };
+    min_chunk.max(n_t.div_ceil(target_splits))
 }
 
 /// Context length from which two draft tokens share one attention pass (`attention_pair`); `OCAK_ATTN_PAIR_MIN` overrides.

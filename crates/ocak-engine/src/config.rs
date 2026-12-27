@@ -1084,6 +1084,10 @@ impl ModelConfig {
 
         // Check all trunk 2D weight tensor types are supported by our kernels
         for t in &g.tensors {
+            // Neutrino-2's packed weights: `inkling_exec` checks them itself.
+            if cfg.arch == "inkling2_loop" && t.ty == ocak_gguf::GgmlType::I32 {
+                continue;
+            }
             if t.n_dims == 2 {
                 // Skip MTP extra layers (blk.{n_layer_phys}..)
                 if let Some(rest) = t.name.strip_prefix("blk.") {

@@ -34,6 +34,8 @@ pub mod nemochonk_vk;
 pub mod nemotron_h_exec;
 #[cfg(feature = "vulkan")]
 pub mod nemotron_h_vk;
+#[cfg(feature = "vulkan")]
+mod neutrino;
 mod nn;
 pub mod qwen4_exec;
 #[cfg(feature = "hip")]

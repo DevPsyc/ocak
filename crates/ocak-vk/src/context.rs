@@ -59,7 +59,11 @@ pub struct VkContext {
     pub(crate) rdna3_plus: bool,
     /// Whether the device supports `shaderFloat16` (required only for the fp16 tiled matmul / flash prefill kernels).
     pub(crate) has_fp16: bool,
+    /// `shaderInt16`: the trellis decoder does its hash on two states at a time.
+    pub(crate) has_int16: bool,
     pub(crate) pipelines: Pipelines,
+    /// Built when a model with packed weights is loaded.
+    pub(crate) packed: std::sync::OnceLock<crate::recorder::packed::PackedPipelines>,
     pub(crate) iq_buf: vk::Buffer,
     pub(crate) iq_mem: vk::DeviceMemory,
     /// Device-local scratch for split-K attention partials (bump-allocated per recording).
@@ -657,6 +661,7 @@ impl VkContext {
             } else {
                 false
             };
+            let has_int16 = instance.get_physical_device_features(phys).shader_int16 != 0;
             let has_fp16 = {
                 let mut avail12 = vk::PhysicalDeviceVulkan12Features::default();
                 let mut avail2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut avail12);
@@ -785,7 +790,10 @@ impl VkContext {
                 .shader_integer_dot_product(true)
                 .subgroup_size_control(sg_policy != Sg32Policy::None || dn16_pin || attn16_pin || coopmat)
                 .compute_full_subgroups(coopmat);
-            let mut feat2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut feat12).push_next(&mut feat13);
+            let mut feat2 = vk::PhysicalDeviceFeatures2::default()
+                .features(vk::PhysicalDeviceFeatures::default().shader_int16(has_int16))
+                .push_next(&mut feat12)
+                .push_next(&mut feat13);
             let mut mixed = MixedDotFeatures {
                 f16_acc32: 1,
                 ..Default::default()
@@ -992,7 +1000,9 @@ impl VkContext {
                 qmmt_min,
                 rdna3_plus,
                 has_fp16,
+                has_int16,
                 pipelines,
+                packed: std::sync::OnceLock::new(),
                 iq_buf,
                 iq_mem,
                 attn_scratch,
@@ -1531,6 +1541,9 @@ impl Drop for VkContext {
             self.device.destroy_buffer(self.q8_scratch, None);
             self.device.free_memory(self.q8_scratch_mem, None);
             self.pipelines.destroy(&self.device);
+            if let Some(p) = self.packed.get() {
+                p.destroy(&self.device);
+            }
             if let Some(c) = &self.copyq {
                 c.destroy(&self.device);
             }

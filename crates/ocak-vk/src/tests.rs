@@ -4635,3 +4635,151 @@ fn vk_canvas_sample_and_soft_embedding() {
         }
     }
 }
+
+/// Neutrino-2's packed matrices against the CPU kernels (`ocak_cpu::packed`), one vector at a time and in batches.
+#[test]
+fn packed_matrices_match_cpu() {
+    use ocak_cpu::packed;
+    let c = ctx();
+    c.prepare_packed().unwrap();
+    let mut s = 7u32;
+    let mut r = move || {
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        s
+    };
+    let up = |v: &[u32]| {
+        let b = c.create_device_buffer((v.len() * 4) as u64).unwrap();
+        c.upload(&b, 0, bytemuck::cast_slice(v)).unwrap();
+        b
+    };
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+    let check = |name: &str, got: &Buffer, want: &[f32]| {
+        let mut g = vec![0f32; want.len()];
+        c.download(got, 0, bytemuck::cast_slice_mut(&mut g)).unwrap();
+        let top = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let worst = g.iter().zip(want).fold(0f32, |m, (g, w)| m.max((g - w).abs()));
+        assert!(
+            worst < 2e-2 * top && g.iter().all(|v| v.is_finite()),
+            "{name}: off by {worst} of {top}"
+        );
+    };
+    // Householder matrices are orthogonal.
+    let order = |n: usize| -> Vec<f32> { (0..n * n).map(|i| f32::from(u8::from(i % n == i / n)) - 2.0 / n as f32).collect() };
+    let codebook: Vec<u32> = (0..1024)
+        .map(|_| u32::from_le_bytes(std::array::from_fn(|_| ((r() % 201) as i32 - 100) as i8 as u8)))
+        .collect();
+    let states = packed::expand_codebook(&codebook);
+    let b_codebook = up(&codebook);
+
+    // Trellis: 6 matrices of all rates; 40 tokens with 2 experts each, most of them the first.
+    let (n_exp, n_used, m) = (6usize, 2usize, 96usize);
+    for (k, x_div) in [(2304usize, n_used), (1152, 1)] {
+        let tiles = k / packed::TILE;
+        let input = PackedInput::pick(k, 9, true).unwrap();
+        let (mut words, mut index) = (Vec::new(), Vec::new());
+        for e in 0..n_exp {
+            let rate = 4 + e % 5;
+            index.extend([words.len() as u32, rate as u32]);
+            words.extend((0..m * tiles * packed::tile_words(rate)).map(|_| r()));
+        }
+        let scale: Vec<f32> = (0..n_exp * m).map(|_| 0.01 + (r() % 100) as f32 * 1e-4).collect();
+        let sign: Vec<f32> = (0..k).map(|_| if r() % 2 == 0 { 1.0 } else { -1.0 }).collect();
+        let q = order(9);
+        let batch = 40usize;
+        let ids: Vec<u32> = (0..batch).flat_map(|t| [0, 1 + (t % (n_exp - 1)) as u32]).collect();
+        let n = batch * n_used;
+        let x: Vec<f32> = (0..n / x_div * k).map(|_| (r() % 2001) as f32 / 1000.0 - 1.0).collect();
+        let mut want = vec![0f32; n * m];
+        for (e, out) in want.chunks_mut(m).enumerate() {
+            let v = e / x_div;
+            let mut y = vec![0f32; k];
+            packed::rotate(&x[v * k..(v + 1) * k], &sign, &q, 9, &mut y);
+            let y = packed::quantize(&y, packed::TILE);
+            let a = ids[e] as usize;
+            let (first, rate) = (index[2 * a] as usize, index[2 * a + 1] as usize);
+            for (b, out) in out.chunks_mut(packed::LANES).enumerate() {
+                packed::trellis_rows(&states, &words[first..], rate, &y, &scale[a * m..], b * packed::LANES, out);
+            }
+        }
+        let w = TrellisBuffers {
+            words: &up(&words),
+            index: &up(&index),
+            scale: &up(&bits(&scale)),
+            codebook: &b_codebook,
+        };
+        let (bx, bs, bq, bids) = (up(&bits(&x)), up(&bits(&sign)), up(&bits(&q)), up(&ids));
+        let by = up(&vec![0; n / x_div * input.words() as usize]);
+        let blist = up(&vec![0; n_exp * (batch + 1)]);
+        let work = Recorder::max_moe_tiles(n as u32, n_exp as u32);
+        let btiles = up(&vec![0; work as usize]);
+        let (one, many) = (up(&vec![0; n * m]), up(&vec![0; n * m]));
+        let mut rec = c.try_begin().unwrap();
+        rec.packed_rot(input, &bx, 0, &bs, &bq, &by, 0, (n / x_div) as u32);
+        rec.moe_group(&bids, &blist, n as u32, n_exp as u32, batch as u32);
+        rec.barrier();
+        rec.moe_tiles(&blist, n_exp as u32, n as u32, &btiles);
+        rec.barrier();
+        rec.trellis_mv(&w, &bids, n as u32, &by, 0, x_div as u32, &one, 0, m as u32, tiles as u32);
+        rec.trellis_mm(
+            &w,
+            &blist,
+            n_exp as u32,
+            batch as u32,
+            (&btiles, work),
+            &by,
+            0,
+            x_div as u32,
+            &many,
+            0,
+            m as u32,
+            tiles as u32,
+        );
+        rec.finish_and_wait().unwrap();
+        check("trellis_mv", &one, &want);
+        check("trellis_mm", &many, &want);
+    }
+
+    // Codes of 3 to 5 bits.
+    let mut table = Vec::new();
+    for b in 3..=5u32 {
+        let value = |c: u32| (c as i32 * 7 - (1 << (b - 1)) * 7) as i8 as u8 as u32;
+        table.extend((0..1u32 << (2 * b)).map(|p| value(p & ((1 << b) - 1)) | value(p >> b) << 8));
+    }
+    table.extend(bits(&[1.0, 0.5, 0.25]));
+    let b_table = up(&table);
+    for (nb, group, k, nq) in [(3, 128, 2304, 9), (4, 128, 2304, 9), (5, 64, 2304, 9), (4, 128, 3072, 3)] {
+        let input = PackedInput::pick(k, nq, false).unwrap();
+        let groups = k / group;
+        let nw = packed::nf_words(nb, group);
+        let mut words: Vec<u32> = (0..m / packed::LANES * groups * nw).map(|_| r()).collect();
+        for g in words.chunks_mut(nw) {
+            let mut f = || half::f16::from_f32(0.1 + (r() % 100) as f32 * 0.01).to_bits() as u32;
+            g[..16].iter_mut().for_each(|w| *w = f() | f() << 16);
+        }
+        let sign: Vec<f32> = (0..k).map(|_| if r() % 2 == 0 { 1.0 } else { -1.0 }).collect();
+        let q = order(nq);
+        for n in [1usize, 37] {
+            let x: Vec<f32> = (0..n * k).map(|_| (r() % 2001) as f32 / 1000.0 - 1.0).collect();
+            let mut want = vec![0f32; n * m];
+            for (x, out) in x.chunks(k).zip(want.chunks_mut(m)) {
+                let mut y = vec![0f32; k];
+                packed::rotate(x, &sign, &q, nq, &mut y);
+                let y = packed::quantize(&y, packed::NF_BLOCK);
+                for (b, out) in out.chunks_mut(packed::LANES).enumerate() {
+                    packed::nf_rows(&table, &words, nb, group, &y, b * packed::LANES, out);
+                }
+            }
+            let (bx, bs, bq, bw) = (up(&bits(&x)), up(&bits(&sign)), up(&bits(&q)), up(&words));
+            let by = up(&vec![0; n * input.words() as usize]);
+            let out = up(&vec![0; n * m]);
+            let mut rec = c.try_begin().unwrap();
+            rec.packed_rot(input, &bx, 0, &bs, &bq, &by, 0, n as u32);
+            rec.barrier();
+            rec.nf_mm(nb as u32, &bw, &b_table, &by, 0, n as u32, &out, 0, m as u32, groups as u32);
+            rec.finish_and_wait().unwrap();
+            check(&format!("nf {nb} bits, {k} columns, {n} vectors"), &out, &want);
+        }
+    }
+}

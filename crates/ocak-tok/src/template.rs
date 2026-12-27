@@ -525,6 +525,7 @@ pub struct JinjaTemplate {
     muse: bool,
     /// OpenAI Harmony (gpt-oss): `reasoning_effort` is low / medium / high, and messages use
     /// `<|start|>assistant<|channel|>analysis|final|commentary<|message|>...<|end|>`.
+    neutrino: bool,
     harmony: bool,
     /// GigaChat 4: thinking is switched by `reasoning`.
     giga: bool,
@@ -707,6 +708,7 @@ impl JinjaTemplate {
                 .split_whitespace()
                 .collect::<String>()
                 .contains("enable_thinkingifenable_thinkingisdefinedelseFalse"),
+            neutrino: source.contains("suppress_thinking"),
             harmony: source.contains("<|channel|>analysis<|message|>") && source.contains("<|channel|>final<|message|>"),
             bos: bos.to_string(),
             eos: eos.to_string(),
@@ -795,6 +797,14 @@ impl JinjaTemplate {
         // Muse Glimmer and Harmony (gpt-oss) have no "off": reasoning is a separate message/channel,
         // skipped by opening the final answer message right away. Not with tools: a call is a message of its own, so the
         // model could only answer in text; it thinks briefly instead.
+        // Neutrino-2's template opens the answer itself; with tools it thinks briefly for the same reason.
+        let neutrino_off = self.neutrino && (!enable_thinking || matches!(reasoning_effort, Some("off" | "none")));
+        let (enable_thinking, reasoning_effort) = match (neutrino_off, tools.is_empty()) {
+            (true, true) => (false, None),
+            (true, false) => (true, Some("minimal")),
+            _ => (enable_thinking, reasoning_effort),
+        };
+        let base = minijinja::context! { enable_thinking => enable_thinking, ..base };
         let (reasoning_effort, open_answer) = match (self.muse, self.harmony, reasoning_effort) {
             (true, _, Some("off")) => (Some("low"), Some(" to=user<|message|>")),
             (true, _, None) if !enable_thinking => (Some("low"), Some(" to=user<|message|>")),
@@ -975,12 +985,14 @@ pub fn resolve_template(
     // Relic-Y2K (`xml_enc`): lists its tools as XML instead of JSON, and has no switch for thinking.
     // ZAYA1.5 (`<zyphra_tool_call>`): always a system turn, and tools in an XML layout of its own.
     // Phi-4 (`<|im_sep|>`): a separator token instead of the newline after the role, and nothing between turns.
-    const OWN: [&str; 5] = [
+    // Neutrino-2 (`suppress_thinking`): Inkling's layout with a system turn of its own, and a switch for thinking.
+    const OWN: [&str; 6] = [
         "Reasoning effort is set to",
         "truncate_history_thinking",
         "macro xml_enc(",
         "<zyphra_tool_call>",
         "<|im_sep|>",
+        "suppress_thinking",
     ];
     let own_template = chat_template.is_some_and(|t| OWN.iter().any(|m| t.contains(m)));
     if !own_template && !matches!(fam, TemplateFamily::Zephyr | TemplateFamily::Llama2 | TemplateFamily::Raw) {
@@ -1290,6 +1302,28 @@ mod jinja_tests {
         assert!(out.starts_with("<|system|>\n"), "{out}");
         assert!(out.ends_with("<|assistant|>\n"), "{out}");
         assert!(out.contains("<|end|>"), "{out}");
+    }
+
+    #[test]
+    fn neutrino_skips_thinking_only_without_tools() {
+        const T: &str = "{%- set suppress_thinking = enable_thinking is sameas false -%}{%- if tools -%}T{%- endif -%}{%- for m in messages -%}<|message_user|>{{ m.content }}{%- endfor -%}[{{ reasoning_effort | default('auto') }}]{%- if suppress_thinking -%}<|message_model|><|content_text|>{%- endif -%}";
+        let (fam, t) = resolve_template(Some(T), "", "", false);
+        assert_eq!(fam, TemplateFamily::Jinja);
+        let t = t.unwrap();
+        let msg = |role: &str, content: &str| ChatMessage {
+            role: role.into(),
+            content: content.into(),
+            ..Default::default()
+        };
+        let (chat, tools) = ([msg("user", "hi")], [msg("tool_declare", r#"[{"name":"f"}]"#), msg("user", "hi")]);
+        let open = "<|message_model|><|content_text|>";
+        for (think, effort) in [(false, None), (true, Some("off")), (true, Some("none"))] {
+            let out = t.render_with(&chat, true, think, effort).unwrap();
+            assert!(out.ends_with(&format!("[auto]{open}")), "{out}");
+            let out = t.render_with(&tools, true, think, effort).unwrap();
+            assert!(out.starts_with('T') && out.ends_with("[minimal]"), "{out}");
+        }
+        assert!(t.render_with(&chat, true, true, Some("high")).unwrap().ends_with("[high]"));
     }
 
     #[test]

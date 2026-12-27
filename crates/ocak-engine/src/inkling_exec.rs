@@ -12,12 +12,20 @@ use ocak_vk::{Buffer, VkContext, WType};
 use rayon::prelude::*;
 use std::sync::Arc;
 
+use crate::neutrino::{
+    self,
+    gpu::{GpuPacked, Inputs, Layer, Scratch},
+    NfMat, Packed, Trellis,
+};
+
 struct Mat2D {
     name: String,
     ty: GgmlType,
     k: usize,
     m: usize,
     gpu: Option<(Buffer, WType)>,
+    /// Neutrino-2's packed codes; `name` and `ty` are not used then.
+    nf: Option<NfMat>,
 }
 
 struct MoEExps {
@@ -35,6 +43,8 @@ struct MoEExps {
     gtt: bool,
     /// LRU cache of some of this layer's experts in VRAM (decode reads these instead of host memory).
     cache: Option<ExpertCache>,
+    /// Neutrino-2's trellis-coded gate-up and down experts, instead of the tensors above.
+    packed: Option<[Trellis; 2]>,
 }
 
 /// VRAM cache of `slots` experts of one layer: gate-up and down slices stacked by slot, plus the LRU state
@@ -86,6 +96,8 @@ struct InklingBatch {
     moe_mid: Buffer,  // [PB * n_used][n_ff]
     moe_tmp: Buffer,  // [PB * n_used][ne]
     moe_out: Buffer,  // [PB][ne]
+    /// Of the packed matrices.
+    packed: Option<Scratch>,
     /// VRAM staging for GTT-resident experts (gate_up, down), when it could be allocated.
     stage: Option<(Buffer, Buffer)>,
 }
@@ -225,6 +237,7 @@ struct InklingGpuState {
     attn_post_hist: Buffer,
     ffn_post_hist: Buffer,
     kv_dim: usize,
+    packed: Option<GpuPacked>,
 }
 
 fn upload_f32(c: &Arc<VkContext>, v: &[f32]) -> Result<Buffer, EngineError> {
@@ -321,6 +334,8 @@ pub struct InklingExec {
     output_norm: Vec<f32>,
     output_res_query: Vec<f32>,
     output_w: Mat2D,
+    /// Set for the packed weights of Neutrino-2; `output_w` is unused then.
+    packed: Option<Packed>,
     phys: Vec<PhysLayer>,
     loop_layers: Vec<LoopLayer>,
     slots: Vec<SlotState>,
@@ -373,7 +388,19 @@ fn load_mat(g: &GgufFile, vk: Option<&Arc<VkContext>>, name: &str, to_gpu: bool)
         k,
         m,
         gpu,
+        nf: None,
     })
+}
+
+fn packed_mat(nf: NfMat) -> Mat2D {
+    Mat2D {
+        name: nf.name.clone(),
+        ty: GgmlType::I32,
+        k: nf.k,
+        m: nf.m,
+        gpu: None,
+        nf: Some(nf),
+    }
 }
 
 #[inline]
@@ -407,6 +434,16 @@ fn clip_heads(x: &mut [f32], scale: Option<&[f32]>, head_dim: usize, n_head: usi
                 *v *= f;
             }
         }
+    }
+}
+
+/// SITU gate of `gu` (gate half, then up half), each times `scale`.
+fn situ(gu: &[f32], beta: f32, lin_beta: f32, scale: f32, out: &mut [f32]) {
+    let (gate, up) = gu.split_at(out.len());
+    for ((o, g), u) in out.iter_mut().zip(gate).zip(up) {
+        let (g, u) = (g * scale, u * scale);
+        let act = beta * (g / beta).tanh() * (1.0 / (1.0 + (-g).exp()));
+        *o = act * if lin_beta > 0.0 { lin_beta * (u / lin_beta).tanh() } else { u };
     }
 }
 
@@ -577,7 +614,20 @@ impl InklingExec {
         let tok_norm = load_f32_vec(&g, "token_embd_norm.weight")?;
         let output_norm = load_f32_vec(&g, "output_norm.weight")?;
         let output_res_query = load_f32_vec(&g, "output_res_query.weight")?;
-        let output_w = load_mat(&g, vk.as_ref(), "output.weight", vk.is_some())?;
+        let packed = neutrino::is_packed(&g)
+            .then(|| Packed::load(&g, n_embd, n_vocab_padded))
+            .transpose()?;
+        let output_w = match &packed {
+            Some(_) => Mat2D {
+                name: "output".into(),
+                ty: GgmlType::I32,
+                k: n_embd,
+                m: n_vocab_padded,
+                gpu: None,
+                nf: None,
+            },
+            None => load_mat(&g, vk.as_ref(), "output.weight", vk.is_some())?,
+        };
 
         let gpu_moe_limit = if vk.is_some() { n_phys.saturating_sub(n_cpu_moe) } else { 0 };
         let mut pb = INK_PB_CHOICES[INK_PB_CHOICES.len() - 1];
@@ -591,14 +641,16 @@ impl InklingExec {
             let n_head_kv = kv_arr.get(i).copied().unwrap_or(8) as usize;
             let n_extent = if is_swa { n_swa } else { n_rel_ext };
 
-            let wq = load_mat(&g, vk.as_ref(), &format!("blk.{i}.attn_q.weight"), vk.is_some())?;
-            let wk = load_mat(&g, vk.as_ref(), &format!("blk.{i}.attn_k.weight"), vk.is_some())?;
-            let wv = load_mat(&g, vk.as_ref(), &format!("blk.{i}.attn_v.weight"), vk.is_some())?;
-            let wo = load_mat(&g, vk.as_ref(), &format!("blk.{i}.attn_output.weight"), vk.is_some())?;
-            let wqkv_gate = load_mat(&g, vk.as_ref(), &format!("blk.{i}.attn_gate.weight"), vk.is_some())?;
+            let [wq, wk, wv, wo, wqkv_gate, attn_rel] = if packed.is_some() {
+                let (q, kv) = (n_head * head_dim, n_head_kv * head_dim);
+                let rows = [q, kv, kv, n_embd, q, n_head * n_rel];
+                neutrino::attention(&g, i, n_embd, rows)?.map(packed_mat)
+            } else {
+                let load = |s: &str| load_mat(&g, vk.as_ref(), &format!("blk.{i}.attn_{s}.weight"), vk.is_some());
+                [load("q")?, load("k")?, load("v")?, load("output")?, load("gate")?, load("rel")?]
+            };
             let attn_q_clip = load_f32_vec(&g, &format!("blk.{i}.attn_q_clip.weight"))?;
             let attn_sink_proj = load_mat(&g, vk.as_ref(), &format!("blk.{i}.attn_sink_proj.weight"), vk.is_some())?;
-            let attn_rel = load_mat(&g, vk.as_ref(), &format!("blk.{i}.attn_rel.weight"), vk.is_some())?;
             let attn_rel_bias = load_f32_vec(&g, &format!("blk.{i}.attn_rel_bias.weight"))?;
             let attn_rel_clip = load_f32_vec(&g, &format!("blk.{i}.attn_rel_clip.weight"))?;
             let attn_k_conv = load_f32_vec(&g, &format!("blk.{i}.attn_k_conv.weight"))?;
@@ -648,14 +700,19 @@ impl InklingExec {
 
             let gu_name = format!("blk.{i}.ffn_gate_up_exps.weight");
             let dn_name = format!("blk.{i}.ffn_down_exps.weight");
-            let t_gu = g
-                .tensor(&gu_name)
-                .ok_or_else(|| EngineError::Unsupported(format!("missing {gu_name}")))?;
-            let t_dn = g
-                .tensor(&dn_name)
-                .ok_or_else(|| EngineError::Unsupported(format!("missing {dn_name}")))?;
-            let gu_stride = t_gu.ty.row_bytes(n_embd).unwrap() * (2 * n_ff_exp);
-            let dn_stride = t_dn.ty.row_bytes(n_ff_exp).unwrap() * n_embd;
+            let packed_exps = match &packed {
+                Some(_) => Some(neutrino::experts(&g, i, n_embd, n_ff_exp, n_expert)?),
+                None => None,
+            };
+            let stride = |name: &str, k: usize, m: usize| {
+                if packed_exps.is_some() {
+                    return Ok((GgmlType::I32, 0));
+                }
+                let t = g.tensor(name).ok_or_else(|| EngineError::Unsupported(format!("missing {name}")))?;
+                Ok::<_, EngineError>((t.ty, t.ty.row_bytes(k).unwrap() * m))
+            };
+            let (gu_ty, gu_stride) = stride(&gu_name, n_embd, 2 * n_ff_exp)?;
+            let (dn_ty, dn_stride) = stride(&dn_name, n_ff_exp, n_embd)?;
             let gu_scale = load_f32_vec(&g, &format!("blk.{i}.ffn_gate_up_exps.scale")).unwrap_or_else(|_| vec![1.0; n_expert]);
             let dn_scale = load_f32_vec(&g, &format!("blk.{i}.ffn_down_exps.scale")).unwrap_or_else(|_| vec![1.0; n_expert]);
 
@@ -694,8 +751,8 @@ impl InklingExec {
                 exps: MoEExps {
                     gu_name,
                     dn_name,
-                    gu_ty: t_gu.ty,
-                    dn_ty: t_dn.ty,
+                    gu_ty,
+                    dn_ty,
                     gu_stride,
                     dn_stride,
                     gu_scale,
@@ -704,6 +761,7 @@ impl InklingExec {
                     gpu_dn: None,
                     gtt: false,
                     cache: None,
+                    packed: packed_exps,
                 },
             });
         }
@@ -718,6 +776,57 @@ impl InklingExec {
         }
         for i in core_end..n_phys {
             moe_order.push(i);
+        }
+        let mut vram_moe_placed = 0usize;
+        let mut packed_gpu = None;
+        if let (Some(p), Some(c)) = (&packed, &vk) {
+            // Expert tiles go to VRAM as far as they leave room for the KV cache and a prefill batch, core layers first.
+            let kv_dim = phys[0].n_head_kv * head_dim;
+            let chunk = |c| {
+                prefill_chunk_bytes(
+                    &phys,
+                    n_slot,
+                    n_phys,
+                    core_start,
+                    core_end,
+                    n_embd,
+                    kv_dim,
+                    head_dim,
+                    n_expert,
+                    n_expert_used,
+                    n_ff_exp,
+                    max_ctx,
+                    n_swa,
+                    c,
+                )
+            };
+            let bytes = |i: usize| phys[i].exps.packed.as_ref().map_or(0, |e| Layer::expert_bytes(&g, e));
+            let others: u64 = 512 << 20; // attention, output table, scales
+            let mut room = vram_free_after_margin(c).map_or(u64::MAX, |f| f.saturating_sub(others));
+            let all: u64 = (0..n_phys).map(bytes).sum();
+            let reserve = INK_PB_CHOICES.iter().map(|&c| chunk(c)).find(|r| r + all <= room);
+            room = room.saturating_sub(reserve.unwrap_or_else(|| chunk(INK_PB_CHOICES[INK_PB_CHOICES.len() - 1])));
+            let mut layers: Vec<Option<Layer>> = (0..n_phys).map(|_| None).collect();
+            for (at, &i) in moe_order.iter().enumerate() {
+                let ph = &phys[i];
+                let vram = at < gpu_moe_limit && bytes(i) <= room;
+                room -= if vram { bytes(i) } else { 0 };
+                vram_moe_placed += usize::from(vram);
+                let mats = [&ph.wq, &ph.wk, &ph.wv, &ph.wo, &ph.wqkv_gate, &ph.attn_rel].map(|m| m.nf.as_ref().unwrap());
+                layers[i] = Some(Layer::new(c, &g, mats, ph.exps.packed.as_ref().unwrap(), vram)?);
+            }
+            gpu_moe_count = n_phys;
+            if vram_moe_placed < n_phys {
+                eprintln!("ocak: {vram_moe_placed} of {n_phys} expert layers fit in VRAM, the others are read from host memory");
+            }
+            packed_gpu = Some(GpuPacked::new(
+                c,
+                &g,
+                p,
+                layers.into_iter().flatten().collect(),
+                n_expert_used,
+                n_expert,
+            )?);
         }
         // Expert cache: some layers' experts stay in host memory with a VRAM cache of `cache_slots` experts, paid
         // for by keeping fewer layers fully resident (same total VRAM): R resident layers + n_phys - R cached
@@ -757,9 +866,12 @@ impl InklingExec {
             n_expert_used,
             max_total,
         );
-        let mut vram_moe_placed = 0usize;
         for &i in &moe_order {
             let ex = &mut phys[i].exps;
+            if ex.packed.is_some() {
+                cpu_moe_count += usize::from(packed_gpu.is_none());
+                continue;
+            }
             let t_gu = g.tensor(&ex.gu_name).unwrap();
             let t_dn = g.tensor(&ex.dn_name).unwrap();
             let put_vram = vram_moe_placed < resident_layers;
@@ -826,7 +938,7 @@ impl InklingExec {
                 }
             }
         }
-        if cache_slots > 0 {
+        if cache_slots > 0 && packed.is_none() {
             let cached = phys.iter().filter(|p| p.exps.cache.is_some()).count();
             eprintln!(
                 "ocak: inkling expert cache: {cached} layers with {cache_slots} of {n_expert} experts in VRAM, {resident_layers} layers fully resident"
@@ -901,7 +1013,7 @@ impl InklingExec {
         };
 
         let gpu_pipe = if let Some(c) = &vk {
-            if cpu_moe_count == 0 && output_w.gpu.is_some() {
+            if cpu_moe_count == 0 && (output_w.gpu.is_some() || packed_gpu.is_some()) {
                 let mut g_phys = Vec::with_capacity(n_phys);
                 for p in &phys {
                     g_phys.push(InklingGpuPhys {
@@ -1042,6 +1154,7 @@ impl InklingExec {
                     attn_post_hist,
                     ffn_post_hist,
                     kv_dim,
+                    packed: packed_gpu,
                 })
             } else {
                 None
@@ -1094,6 +1207,7 @@ impl InklingExec {
             output_norm,
             output_res_query,
             output_w,
+            packed,
             phys,
             loop_layers,
             slots,
@@ -1114,6 +1228,9 @@ impl InklingExec {
     }
 
     fn matvec(&self, m: &Mat2D, x: &[f32]) -> Result<Vec<f32>, EngineError> {
+        if let (Some(p), Some(nf)) = (&self.packed, &m.nf) {
+            return p.mul(&self.gguf, nf, &x[..m.k]);
+        }
         let mut y = vec![0f32; m.m];
         if let (Some(c), Some((buf, wt)), Some(bx), Some(by)) = (&self.vk, &m.gpu, &self.gpu_x, &self.gpu_y) {
             c.upload(bx, 0, bytemuck::cast_slice(&x[..m.k]))
@@ -1487,7 +1604,18 @@ impl InklingExec {
         let lb = self.situ_lin_beta;
         let mut moe_out = vec![0f32; self.n_embd];
 
-        if let (Some(c), Some((b_gu, wt_gu)), Some((b_dn, wt_dn)), Some(bx), Some(bgu), Some(bmid), Some(by), Some(bsum)) = (
+        if let (Some(p), Some([gu, dn])) = (&self.packed, &exps.packed) {
+            let ids: Vec<usize> = top_w.iter().map(|&(e, _)| e).collect();
+            let gate_up = p.mul_experts(&self.gguf, gu, &ids, &x_moe)?;
+            let mut mid = vec![0f32; ids.len() * n_ff];
+            for (mid, gu) in mid.chunks_exact_mut(n_ff).zip(gate_up.chunks_exact(2 * n_ff)) {
+                situ(gu, beta, lb, 1.0, mid);
+            }
+            let down = p.mul_experts(&self.gguf, dn, &ids, &mid)?;
+            for (&(_, ew), y) in top_w.iter().zip(down.chunks_exact(self.n_embd)) {
+                moe_out.iter_mut().zip(y).for_each(|(o, y)| *o += ew * y);
+            }
+        } else if let (Some(c), Some((b_gu, wt_gu)), Some((b_dn, wt_dn)), Some(bx), Some(bgu), Some(bmid), Some(by), Some(bsum)) = (
             &self.vk,
             &exps.gpu_gu,
             &exps.gpu_dn,
@@ -1549,13 +1677,7 @@ impl InklingExec {
                     2 * n_ff,
                 );
                 let gs = exps.gu_scale[e];
-                for j in 0..n_ff {
-                    let g = gu_buf[j] * gs;
-                    let u = gu_buf[n_ff + j] * gs;
-                    let act = beta * (g / beta).tanh() * (1.0 / (1.0 + (-g).exp()));
-                    let lin = if lb > 0.0 { lb * (u / lb).tanh() } else { u };
-                    mid[j] = act * lin;
-                }
+                situ(&gu_buf, beta, lb, gs, &mut mid);
                 ocak_cpu::gemv(
                     exps.dn_ty,
                     &d_dn[e * exps.dn_stride..(e + 1) * exps.dn_stride],
@@ -1712,18 +1834,31 @@ impl InklingExec {
         let o_s = o_r + p.attn_rel.m as u64;
         let o_g = o_s + p.attn_sink_proj.m as u64;
         let o_kd = o_g + p.wqkv_gate.m as u64;
-        let (bq, wtq) = p.wq.gpu.as_ref().unwrap();
-        let (bk, wtk) = p.wk.gpu.as_ref().unwrap();
-        let (bv, wtv) = p.wv.gpu.as_ref().unwrap();
-        let (br, wtr) = p.attn_rel.gpu.as_ref().unwrap();
-        let (bs, wts) = p.attn_sink_proj.gpu.as_ref().unwrap();
-        let (bg, wtg) = p.wqkv_gate.gpu.as_ref().unwrap();
-        rec.qmv(*wtq, bq, 0, &gp.in_norm_buf, 0, &gp.proj_buf, o_q, ne, p.wq.m as u32);
-        rec.qmv(*wtk, bk, 0, &gp.in_norm_buf, ne as u64, &gp.proj_buf, o_k, ne, p.wk.m as u32);
-        rec.qmv(*wtv, bv, 0, &gp.in_norm_buf, (2 * ne) as u64, &gp.proj_buf, o_v, ne, p.wv.m as u32);
-        rec.qmv(*wtr, br, 0, &gp.in_norm_buf, 0, &gp.proj_buf, o_r, ne, p.attn_rel.m as u32);
-        rec.qmv(*wts, bs, 0, &gp.in_norm_buf, 0, &gp.proj_buf, o_s, ne, p.attn_sink_proj.m as u32);
-        rec.qmv(*wtg, bg, 0, &gp.in_norm_buf, 0, &gp.proj_buf, o_g, ne, p.wqkv_gate.m as u32);
+        if let Some(pk) = &gp.packed {
+            let inputs = Inputs {
+                x: &gp.in_norm_buf,
+                part: ne as u64,
+                n: 1,
+            };
+            pk.rotate_inputs(rec, ip, &pk.one, &inputs);
+            rec.barrier();
+            pk.project(rec, ip, &pk.one, 1, &gp.proj_buf, [o_q, o_k, o_v, o_r, o_g]);
+            let (bs, wts) = p.attn_sink_proj.gpu.as_ref().unwrap();
+            rec.qmv(*wts, bs, 0, &gp.in_norm_buf, 0, &gp.proj_buf, o_s, ne, p.attn_sink_proj.m as u32);
+        } else {
+            let mats = [
+                (&p.wq, 0, o_q),
+                (&p.wk, ne as u64, o_k),
+                (&p.wv, (2 * ne) as u64, o_v),
+                (&p.attn_rel, 0, o_r),
+                (&p.attn_sink_proj, 0, o_s),
+                (&p.wqkv_gate, 0, o_g),
+            ];
+            for (m, x_off, off) in mats {
+                let (b, wt) = m.gpu.as_ref().unwrap();
+                rec.qmv(*wt, b, 0, &gp.in_norm_buf, x_off, &gp.proj_buf, off, ne, m.m as u32);
+            }
+        }
 
         let mut has_dyn = false;
         let mut o_vd = o_kd;
@@ -1736,6 +1871,9 @@ impl InklingExec {
             has_dyn = true;
         }
         rec.barrier();
+        if let Some(pk) = &gp.packed {
+            pk.correct_q(rec, ip, &pk.one, 1, &gp.proj_buf, o_q);
+        }
 
         // 5. ShortConv on K and V (both in parallel!)
         let kv_hist_off = (il as u32 * kv_dim * nh_hist) as u64;
@@ -1812,9 +1950,13 @@ impl InklingExec {
         rec.barrier();
 
         // 7. wo + attn_post_conv -> cur
-        let (bwo, wtwo) = p.wo.gpu.as_ref().unwrap();
-        rec.qmv(*wtwo, bwo, 0, &gp.attn_cat, 0, &gp.o_proj, 0, p.wo.k as u32, ne);
-        rec.barrier();
+        if let Some(pk) = &gp.packed {
+            pk.attention_out(rec, ip, &pk.one, 1, &gp.attn_cat, &gp.o_proj);
+        } else {
+            let (bwo, wtwo) = p.wo.gpu.as_ref().unwrap();
+            rec.qmv(*wtwo, bwo, 0, &gp.attn_cat, 0, &gp.o_proj, 0, p.wo.k as u32, ne);
+            rec.barrier();
+        }
         let post_hist_off = (il as u32 * ne * nh_hist) as u64;
         rec.inkling_conv(
             &gp.o_proj,
@@ -1897,81 +2039,98 @@ impl InklingExec {
             );
         }
         rec.barrier();
-        let (b_gu, wt_gu) = p.exps.gpu_gu.as_ref().unwrap();
-        let (b_dn, wt_dn) = p.exps.gpu_dn.as_ref().unwrap();
-        // With an expert cache the matmuls read the VRAM copies through slot ids; scales and weights below keep
-        // using the real expert ids.
-        let (b_gu, b_dn, mm_ids) = match &p.exps.cache {
-            Some(cache) => {
-                rec.moe_cache_resolve(
-                    &gp.top_ids,
-                    &cache.state,
-                    &gp.cache_slot_ids,
-                    &gp.cache_misses,
-                    n_used,
-                    self.n_expert as u32,
-                    cache.slots,
-                );
-                rec.barrier();
-                rec.moe_cache_fill(
-                    &gp.cache_misses,
-                    b_gu,
-                    &cache.gu,
-                    b_dn,
-                    &cache.dn,
-                    (p.exps.gu_stride / 16) as u32,
-                    (p.exps.dn_stride / 16) as u32,
-                    n_used,
-                );
-                rec.barrier();
-                (&cache.gu, &cache.dn, &gp.cache_slot_ids)
-            }
-            None => (b_gu, b_dn, &gp.top_ids),
-        };
-        rec.qmv_id_batch(
-            *wt_gu,
-            b_gu,
-            mm_ids,
-            0,
-            n_used,
-            &gp.x_moe,
-            0,
-            0,
-            &gp.moe_gu,
-            0,
-            ne,
-            (2 * self.n_ff_exp) as u32,
-            p.exps.gu_stride as u64,
-        );
-        rec.barrier();
-        rec.situ_id_batch(
-            &gp.moe_gu,
-            &gp.moe_mid,
-            &gp.top_ids,
-            &gph.gu_scale,
-            self.n_ff_exp as u32,
-            0,
-            n_used,
-            self.situ_beta,
-            self.situ_lin_beta,
-        );
-        rec.barrier();
-        rec.qmv_id_batch(
-            *wt_dn,
-            b_dn,
-            mm_ids,
-            0,
-            n_used,
-            &gp.moe_mid,
-            0,
-            self.n_ff_exp as u32,
-            &gp.moe_tmp,
-            0,
-            self.n_ff_exp as u32,
-            ne,
-            p.exps.dn_stride as u64,
-        );
-        rec.barrier();
+        if let Some(pk) = &gp.packed {
+            pk.experts(rec, ip, &pk.one, false, &gp.x_moe, &gp.top_ids, None, 1, n_used, &gp.moe_gu);
+            rec.situ_id_batch(
+                &gp.moe_gu,
+                &gp.moe_mid,
+                &gp.top_ids,
+                &gph.gu_scale,
+                self.n_ff_exp as u32,
+                0,
+                n_used,
+                self.situ_beta,
+                self.situ_lin_beta,
+            );
+            rec.barrier();
+            pk.experts(rec, ip, &pk.one, true, &gp.moe_mid, &gp.top_ids, None, 1, n_used, &gp.moe_tmp);
+        } else {
+            let (b_gu, wt_gu) = p.exps.gpu_gu.as_ref().unwrap();
+            let (b_dn, wt_dn) = p.exps.gpu_dn.as_ref().unwrap();
+            // With an expert cache the matmuls read the VRAM copies through slot ids; scales and weights below keep
+            // using the real expert ids.
+            let (b_gu, b_dn, mm_ids) = match &p.exps.cache {
+                Some(cache) => {
+                    rec.moe_cache_resolve(
+                        &gp.top_ids,
+                        &cache.state,
+                        &gp.cache_slot_ids,
+                        &gp.cache_misses,
+                        n_used,
+                        self.n_expert as u32,
+                        cache.slots,
+                    );
+                    rec.barrier();
+                    rec.moe_cache_fill(
+                        &gp.cache_misses,
+                        b_gu,
+                        &cache.gu,
+                        b_dn,
+                        &cache.dn,
+                        (p.exps.gu_stride / 16) as u32,
+                        (p.exps.dn_stride / 16) as u32,
+                        n_used,
+                    );
+                    rec.barrier();
+                    (&cache.gu, &cache.dn, &gp.cache_slot_ids)
+                }
+                None => (b_gu, b_dn, &gp.top_ids),
+            };
+            rec.qmv_id_batch(
+                *wt_gu,
+                b_gu,
+                mm_ids,
+                0,
+                n_used,
+                &gp.x_moe,
+                0,
+                0,
+                &gp.moe_gu,
+                0,
+                ne,
+                (2 * self.n_ff_exp) as u32,
+                p.exps.gu_stride as u64,
+            );
+            rec.barrier();
+            rec.situ_id_batch(
+                &gp.moe_gu,
+                &gp.moe_mid,
+                &gp.top_ids,
+                &gph.gu_scale,
+                self.n_ff_exp as u32,
+                0,
+                n_used,
+                self.situ_beta,
+                self.situ_lin_beta,
+            );
+            rec.barrier();
+            rec.qmv_id_batch(
+                *wt_dn,
+                b_dn,
+                mm_ids,
+                0,
+                n_used,
+                &gp.moe_mid,
+                0,
+                self.n_ff_exp as u32,
+                &gp.moe_tmp,
+                0,
+                self.n_ff_exp as u32,
+                ne,
+                p.exps.dn_stride as u64,
+            );
+            rec.barrier();
+        }
         rec.add_scaled_exp_id_batch(&gp.moe_out, &gp.moe_tmp, &gp.top_w, &gp.top_ids, &gph.dn_scale, ne, 0, n_used, true);
         rec.barrier();
 
@@ -2001,7 +2160,9 @@ impl InklingExec {
 fn batch_floats_per_token(phys: &[PhysLayer], ne: usize, kv_dim: usize, head_dim: usize, n_expert: usize, nu: usize, n_ff: usize) -> usize {
     let n_head_max = phys.iter().map(|p| p.n_head).max().unwrap_or(1);
     let proj_max = phys.iter().map(proj_total).max().unwrap_or(1);
-    ne * 68 + 3 * 256 + proj_max + 2 * kv_dim + n_head_max * head_dim + 2 * n_expert + 2 * nu + nu * 3 * n_ff + nu * ne
+    let packed = phys.iter().any(|p| p.exps.packed.is_some());
+    let scratch = if packed { Scratch::floats_per_token(nu) } else { 0 };
+    ne * 68 + 3 * 256 + proj_max + 2 * kv_dim + n_head_max * head_dim + 2 * n_expert + 2 * nu + nu * 3 * n_ff + nu * ne + scratch
 }
 
 /// VRAM staging for GTT-resident experts: the largest such layer's gate/up and down tensors.
@@ -2208,6 +2369,10 @@ impl InklingExec {
                 moe_mid: mk(pb * nu * self.n_ff_exp)?,
                 moe_tmp: mk(pb * nu * ne)?,
                 moe_out: mk(pb * ne)?,
+                packed: match gp.packed {
+                    Some(_) => Some(Scratch::new(c, pb, nu, self.n_expert).ok()?),
+                    None => None,
+                },
                 stage: None,
             })
         })();
@@ -2385,18 +2550,32 @@ impl InklingExec {
 
         // 4. Projections (each into its own [PB][m] region)
         let [o_q, o_k, o_v, o_r, o_s, o_g, o_kd, o_vd] = proj_regions(p, self.pb);
-        let (bq, wtq) = p.wq.gpu.as_ref().unwrap();
-        let (bk, wtk) = p.wk.gpu.as_ref().unwrap();
-        let (bv, wtv) = p.wv.gpu.as_ref().unwrap();
-        let (br, wtr) = p.attn_rel.gpu.as_ref().unwrap();
-        let (bs, wts) = p.attn_sink_proj.gpu.as_ref().unwrap();
-        let (bg, wtg) = p.wqkv_gate.gpu.as_ref().unwrap();
-        rec.qmm(*wtq, bq, 0, &bb.in_norm, 0, &bb.proj, o_q, ne, p.wq.m as u32, b);
-        rec.qmm(*wtk, bk, 0, &bb.in_norm, part, &bb.proj, o_k, ne, p.wk.m as u32, b);
-        rec.qmm(*wtv, bv, 0, &bb.in_norm, 2 * part, &bb.proj, o_v, ne, p.wv.m as u32, b);
-        rec.qmm(*wtr, br, 0, &bb.in_norm, 0, &bb.proj, o_r, ne, p.attn_rel.m as u32, b);
-        rec.qmm(*wts, bs, 0, &bb.in_norm, 0, &bb.proj, o_s, ne, p.attn_sink_proj.m as u32, b);
-        rec.qmm(*wtg, bg, 0, &bb.in_norm, 0, &bb.proj, o_g, ne, p.wqkv_gate.m as u32, b);
+        let packed = gp.packed.as_ref().zip(bb.packed.as_ref());
+        if let Some((pk, scratch)) = packed {
+            let inputs = Inputs {
+                x: &bb.in_norm,
+                part,
+                n: b,
+            };
+            pk.rotate_inputs(rec, ip, scratch, &inputs);
+            rec.barrier();
+            pk.project(rec, ip, scratch, b, &bb.proj, [o_q, o_k, o_v, o_r, o_g]);
+            let (bs, wts) = p.attn_sink_proj.gpu.as_ref().unwrap();
+            rec.qmm(*wts, bs, 0, &bb.in_norm, 0, &bb.proj, o_s, ne, p.attn_sink_proj.m as u32, b);
+        } else {
+            let mats = [
+                (&p.wq, 0, o_q),
+                (&p.wk, part, o_k),
+                (&p.wv, 2 * part, o_v),
+                (&p.attn_rel, 0, o_r),
+                (&p.attn_sink_proj, 0, o_s),
+                (&p.wqkv_gate, 0, o_g),
+            ];
+            for (m, x_off, off) in mats {
+                let (w, wt) = m.gpu.as_ref().unwrap();
+                rec.qmm(*wt, w, 0, &bb.in_norm, x_off, &bb.proj, off, ne, m.m as u32, b);
+            }
+        }
         let mut dyn_w = (0u32, 0u32);
         if let (Some(kp), Some(vp)) = (&p.attn_k_conv_proj, &p.attn_v_conv_proj) {
             let (bkd, wtkd) = kp.gpu.as_ref().unwrap();
@@ -2407,6 +2586,9 @@ impl InklingExec {
         }
         let has_dyn = dyn_w.0 > 0;
         rec.barrier();
+        if let Some((pk, scratch)) = packed {
+            pk.correct_q(rec, ip, scratch, b, &bb.proj, o_q);
+        }
 
         // 5. ShortConv on K and V over the token batch
         let kv_hist_off = (il as u32 * kv_dim * nh_hist) as u64;
@@ -2517,9 +2699,13 @@ impl InklingExec {
         rec.barrier();
 
         // 7. wo + attn_post_conv -> cur
-        let (bwo, wtwo) = p.wo.gpu.as_ref().unwrap();
-        rec.qmm(*wtwo, bwo, 0, &bb.attn_cat, 0, &bb.o_proj, 0, p.wo.k as u32, ne, b);
-        rec.barrier();
+        if let Some((pk, scratch)) = packed {
+            pk.attention_out(rec, ip, scratch, b, &bb.attn_cat, &bb.o_proj);
+        } else {
+            let (bwo, wtwo) = p.wo.gpu.as_ref().unwrap();
+            rec.qmm(*wtwo, bwo, 0, &bb.attn_cat, 0, &bb.o_proj, 0, p.wo.k as u32, ne, b);
+            rec.barrier();
+        }
         let post_hist_off = (il as u32 * ne * nh_hist) as u64;
         rec.inkling_conv_batch(
             &bb.o_proj,
@@ -2610,114 +2796,135 @@ impl InklingExec {
             self.exp_w_scale,
             b,
         );
-        let (b_gu, wt_gu) = p.exps.gpu_gu.as_ref().unwrap();
-        let (b_dn, wt_dn) = p.exps.gpu_dn.as_ref().unwrap();
-        let (gu_buf, dn_buf) = match &bb.stage {
-            Some((sg, sd))
-                if p.exps.gtt
-                    && b >= 32
-                    && self
-                        .vk
-                        .as_ref()
-                        .is_some_and(|vk| crate::expert_cache::copy_experts_first(vk, b, 256, &[*wt_gu, *wt_dn])) =>
-            {
-                rec.copy_buf_bytes(b_gu, sg, (p.exps.gu_stride * self.n_expert) as u64);
-                rec.copy_buf_bytes(b_dn, sd, (p.exps.dn_stride * self.n_expert) as u64);
-                (sg, sd)
+        if let Some((pk, scratch)) = packed {
+            rec.barrier();
+            rec.moe_group(&bb.top_ids, &bb.moe_list, b * nu, n_exp, b);
+            rec.barrier();
+            let list = Some((&bb.moe_list, n_exp, b));
+            pk.experts(rec, ip, scratch, false, &bb.x_moe, &bb.top_ids, list, b, nu, &bb.moe_gu);
+            rec.situ_id_batch(
+                &bb.moe_gu,
+                &bb.moe_mid,
+                &bb.top_ids,
+                &gph.gu_scale,
+                n_ff,
+                0,
+                b * nu,
+                self.situ_beta,
+                self.situ_lin_beta,
+            );
+            rec.barrier();
+            pk.experts(rec, ip, scratch, true, &bb.moe_mid, &bb.top_ids, list, b, nu, &bb.moe_tmp);
+        } else {
+            let (b_gu, wt_gu) = p.exps.gpu_gu.as_ref().unwrap();
+            let (b_dn, wt_dn) = p.exps.gpu_dn.as_ref().unwrap();
+            let (gu_buf, dn_buf) = match &bb.stage {
+                Some((sg, sd))
+                    if p.exps.gtt
+                        && b >= 32
+                        && self
+                            .vk
+                            .as_ref()
+                            .is_some_and(|vk| crate::expert_cache::copy_experts_first(vk, b, 256, &[*wt_gu, *wt_dn])) =>
+                {
+                    rec.copy_buf_bytes(b_gu, sg, (p.exps.gu_stride * self.n_expert) as u64);
+                    rec.copy_buf_bytes(b_dn, sd, (p.exps.dn_stride * self.n_expert) as u64);
+                    (sg, sd)
+                }
+                _ => (b_gu, b_dn),
+            };
+            rec.barrier();
+            rec.moe_group(&bb.top_ids, &bb.moe_list, b * nu, n_exp, b);
+            rec.barrier();
+            let ok_gu = rec.qmm_grouped(
+                *wt_gu,
+                gu_buf,
+                0,
+                p.exps.gu_stride as u64,
+                &bb.x_moe,
+                0,
+                ne,
+                nu,
+                b,
+                &bb.moe_gu,
+                0,
+                ne,
+                2 * n_ff,
+                n_exp,
+                Some(&bb.moe_list),
+                b,
+            );
+            if !ok_gu {
+                for t in 0..b {
+                    rec.qmv_id_batch(
+                        *wt_gu,
+                        gu_buf,
+                        &bb.top_ids,
+                        t * nu,
+                        nu,
+                        &bb.x_moe,
+                        (t * ne) as u64,
+                        0,
+                        &bb.moe_gu,
+                        (t * nu * 2 * n_ff) as u64,
+                        ne,
+                        2 * n_ff,
+                        p.exps.gu_stride as u64,
+                    );
+                }
             }
-            _ => (b_gu, b_dn),
-        };
-        rec.barrier();
-        rec.moe_group(&bb.top_ids, &bb.moe_list, b * nu, n_exp, b);
-        rec.barrier();
-        let ok_gu = rec.qmm_grouped(
-            *wt_gu,
-            gu_buf,
-            0,
-            p.exps.gu_stride as u64,
-            &bb.x_moe,
-            0,
-            ne,
-            nu,
-            b,
-            &bb.moe_gu,
-            0,
-            ne,
-            2 * n_ff,
-            n_exp,
-            Some(&bb.moe_list),
-            b,
-        );
-        if !ok_gu {
-            for t in 0..b {
-                rec.qmv_id_batch(
-                    *wt_gu,
-                    gu_buf,
-                    &bb.top_ids,
-                    t * nu,
-                    nu,
-                    &bb.x_moe,
-                    (t * ne) as u64,
-                    0,
-                    &bb.moe_gu,
-                    (t * nu * 2 * n_ff) as u64,
-                    ne,
-                    2 * n_ff,
-                    p.exps.gu_stride as u64,
-                );
+            rec.barrier();
+            rec.situ_id_batch(
+                &bb.moe_gu,
+                &bb.moe_mid,
+                &bb.top_ids,
+                &gph.gu_scale,
+                n_ff,
+                0,
+                b * nu,
+                self.situ_beta,
+                self.situ_lin_beta,
+            );
+            rec.barrier();
+            let ok_dn = rec.qmm_grouped(
+                *wt_dn,
+                dn_buf,
+                0,
+                p.exps.dn_stride as u64,
+                &bb.moe_mid,
+                0,
+                n_ff,
+                1,
+                b * nu,
+                &bb.moe_tmp,
+                0,
+                n_ff,
+                ne,
+                n_exp,
+                Some(&bb.moe_list),
+                b,
+            );
+            if !ok_dn {
+                for t in 0..b {
+                    rec.qmv_id_batch(
+                        *wt_dn,
+                        dn_buf,
+                        &bb.top_ids,
+                        t * nu,
+                        nu,
+                        &bb.moe_mid,
+                        (t * nu * n_ff) as u64,
+                        n_ff,
+                        &bb.moe_tmp,
+                        (t * nu * ne) as u64,
+                        n_ff,
+                        ne,
+                        p.exps.dn_stride as u64,
+                    );
+                }
             }
+            rec.barrier();
         }
-        rec.barrier();
-        rec.situ_id_batch(
-            &bb.moe_gu,
-            &bb.moe_mid,
-            &bb.top_ids,
-            &gph.gu_scale,
-            n_ff,
-            0,
-            b * nu,
-            self.situ_beta,
-            self.situ_lin_beta,
-        );
-        rec.barrier();
-        let ok_dn = rec.qmm_grouped(
-            *wt_dn,
-            dn_buf,
-            0,
-            p.exps.dn_stride as u64,
-            &bb.moe_mid,
-            0,
-            n_ff,
-            1,
-            b * nu,
-            &bb.moe_tmp,
-            0,
-            n_ff,
-            ne,
-            n_exp,
-            Some(&bb.moe_list),
-            b,
-        );
-        if !ok_dn {
-            for t in 0..b {
-                rec.qmv_id_batch(
-                    *wt_dn,
-                    dn_buf,
-                    &bb.top_ids,
-                    t * nu,
-                    nu,
-                    &bb.moe_mid,
-                    (t * nu * n_ff) as u64,
-                    n_ff,
-                    &bb.moe_tmp,
-                    (t * nu * ne) as u64,
-                    n_ff,
-                    ne,
-                    p.exps.dn_stride as u64,
-                );
-            }
-        }
-        rec.barrier();
         rec.add_scaled_exp_id_tokens(&bb.moe_out, &bb.moe_tmp, &bb.top_w, &bb.top_ids, &gph.dn_scale, ne, 0, nu, true, b);
         rec.barrier();
 
@@ -2872,9 +3079,13 @@ impl InklingExec {
             rec.barrier();
         }
         if out.logits {
-            let (bo, wto) = self.output_w.gpu.as_ref().unwrap();
-            rec.qmv(*wto, bo, 0, &gp.hidden_buf, 0, &gp.logits_buf, 0, ne32, self.output_w.m as u32);
-            rec.barrier();
+            if let Some(pk) = &gp.packed {
+                pk.logits(&mut rec, &gp.hidden_buf, &gp.logits_buf);
+            } else {
+                let (bo, wto) = self.output_w.gpu.as_ref().unwrap();
+                rec.qmv(*wto, bo, 0, &gp.hidden_buf, 0, &gp.logits_buf, 0, ne32, self.output_w.m as u32);
+                rec.barrier();
+            }
         }
         rec.finish_and_wait().map_err(be)?;
         let mut hidden = Vec::new();
@@ -3196,9 +3407,13 @@ impl InklingExec {
                 rec.barrier();
             }
             if out.logits {
-                let (bo, wto) = self.output_w.gpu.as_ref().unwrap();
-                rec.qmv(*wto, bo, 0, &gp.hidden_buf, 0, &gp.logits_buf, 0, ne, self.output_w.m as u32);
-                rec.barrier();
+                if let Some(pk) = &gp.packed {
+                    pk.logits(&mut rec, &gp.hidden_buf, &gp.logits_buf);
+                } else {
+                    let (bo, wto) = self.output_w.gpu.as_ref().unwrap();
+                    rec.qmv(*wto, bo, 0, &gp.hidden_buf, 0, &gp.logits_buf, 0, ne, self.output_w.m as u32);
+                    rec.barrier();
+                }
             }
             if argmax {
                 rec.argmax(&gp.logits_buf, 0, &gp.argmax_buf, self.n_vocab_unpadded as u32);
@@ -3301,7 +3516,10 @@ impl InklingExec {
             self.hidden.copy_from_slice(&cur);
         }
         if out.logits {
-            let full = self.matvec(&self.output_w, &cur)?;
+            let full = match &self.packed {
+                Some(p) => p.logits(&self.gguf, &cur)?,
+                None => self.matvec(&self.output_w, &cur)?,
+            };
             for i in 0..self.n_vocab_unpadded {
                 let v = full[i];
                 self.logits[i] = if self.softcap > 0.0 {

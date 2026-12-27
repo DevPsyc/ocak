@@ -147,6 +147,8 @@ fn main() {
         "dflash2_conv",
         "dflash_attn",
         "dflash_topk16",
+        "gather_rows",
+        "moe_tiles",
     ];
     let has_glslc = Command::new("glslc").arg("--version").output().is_ok();
     let has_usr_glslc = !has_glslc && Command::new("/usr/bin/glslc").arg("--version").output().is_ok();
@@ -167,6 +169,36 @@ fn main() {
     println!("cargo:rerun-if-changed=shaders/qmv_q8r.comp");
     let variants: &[(&str, &str, &[&str])] = &[
         ("attention_split_wide", "shaders/attention_split.comp", &["-DNJ=8"]),
+        // Neutrino-2's packed matrices (`recorder/packed.rs`): input vectors of the experts and of the attention.
+        (
+            "packed_rot_2304t",
+            "shaders/packed_rot.comp",
+            &["-DN=2304u", "-DNQ=9u", "-DTILE=576u", "-DHEAD=16u"],
+        ),
+        (
+            "packed_rot_1152t",
+            "shaders/packed_rot.comp",
+            &["-DN=1152u", "-DNQ=9u", "-DTILE=576u", "-DHEAD=16u"],
+        ),
+        (
+            "packed_rot_2304",
+            "shaders/packed_rot.comp",
+            &["-DN=2304u", "-DNQ=9u", "-DTILE=128u", "-DHEAD=32u"],
+        ),
+        (
+            "packed_rot_3072",
+            "shaders/packed_rot.comp",
+            &["-DN=3072u", "-DNQ=3u", "-DTILE=128u", "-DHEAD=32u"],
+        ),
+        ("trellis_mv", "shaders/trellis_mm.comp", &["-DNV=1"]),
+        ("trellis_mm", "shaders/trellis_mm.comp", &["-DNV=16", "-DBLOCK=8u"]),
+        ("trellis_mv_i16", "shaders/trellis_mm.comp", &["-DNV=1", "-DINT16"]),
+        ("trellis_mm_i16", "shaders/trellis_mm.comp", &["-DNV=16", "-DBLOCK=8u", "-DINT16"]),
+        ("nf3_mv", "shaders/nf_mm.comp", &["-DBITS=3u", "-DGROUP=128u", "-DNV=1"]),
+        ("nf4_mv", "shaders/nf_mm.comp", &["-DBITS=4u", "-DGROUP=128u", "-DNV=1"]),
+        ("nf5_mv", "shaders/nf_mm.comp", &["-DBITS=5u", "-DGROUP=64u", "-DNV=1"]),
+        ("nf4_mm", "shaders/nf_mm.comp", &["-DBITS=4u", "-DGROUP=128u", "-DNV=32"]),
+        ("nf5_mm", "shaders/nf_mm.comp", &["-DBITS=5u", "-DGROUP=64u", "-DNV=32"]),
         ("attention_wide", "shaders/attention.comp", &["-DNJ=8"]),
         ("embed_soft", "shaders/embed.comp", &["-DSOFT"]),
         ("moe_stage_listed", "shaders/moe_cache_fill.comp", &["-DLISTED"]),

@@ -23,6 +23,10 @@ pub(crate) fn effective_backend(g: &GgufFile, cfg: &ModelConfig, backend: Backen
         note!(log, "ocak: {} runs on Vulkan (no HIP path yet)", cfg.arch);
         return BackendKind::Vulkan;
     }
+    if g.tensor("trellis_codebook").is_some() {
+        note!(log, "ocak: Neutrino-2's packed weights run on Vulkan (no HIP path yet)");
+        return BackendKind::Vulkan;
+    }
     let spills = spec.hip_spills_experts || cfg.moe.is_some_and(|m| m.gemma4);
     if !spills && vram_total_free().is_some_and(|free| g.file_len() + (1536 << 20) > free) {
         note!(log, "ocak: {} runs on Vulkan (weights exceed free VRAM)", cfg.arch);
@@ -566,7 +570,12 @@ fn offloaded_expert_bytes(g: &GgufFile, arch: &str, n_cpu: usize) -> u64 {
         order.extend(0..start);
         order.extend(end..n_phys);
         for i in order.into_iter().rev().take(n_cpu) {
-            for name in ["ffn_gate_up_exps.weight", "ffn_down_exps.weight"] {
+            for name in [
+                "ffn_gate_up_exps.weight",
+                "ffn_down_exps.weight",
+                "ffn_gate_up_exps.tb_data",
+                "ffn_down_exps.tb_data",
+            ] {
                 if let Some(t) = g.tensor(&format!("blk.{i}.{name}")) {
                     sum += t.n_bytes;
                 }

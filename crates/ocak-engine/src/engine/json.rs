@@ -35,7 +35,7 @@ pub(super) struct JsonGate {
     wait_close: Option<u32>,
     /// Nothing is written yet, and the prompt has not opened a reasoning block.
     at_start: bool,
-    /// gpt-oss: still before the message with the answer.
+    /// gpt-oss, Inkling: still before the message with the answer.
     channels: Option<Channels>,
 }
 
@@ -52,6 +52,15 @@ struct Channels {
 impl Channels {
     /// `None` for other models, and when the prompt already opened the answer.
     fn new(tok: &Tokenizer, prompt: &[u32]) -> Option<Self> {
+        // Inkling's messages: `<|message_model|><|content_thinking|>...<|end_message|><|message_model|><|content_text|>...`.
+        if let (Some(start), Some(message)) = (tok.token_id("<|message_model|>"), tok.token_id("<|content_text|>")) {
+            return (prompt.last() != Some(&message)).then_some(Self {
+                start,
+                channel: start,
+                message,
+                header: Some(Vec::new()),
+            });
+        }
         tok.token_id("<|return|>")?;
         let message = tok.token_id("<|message|>")?;
         (prompt.last() != Some(&message)).then_some(Self {

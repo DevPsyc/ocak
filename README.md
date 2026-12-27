@@ -59,7 +59,7 @@ https://github.com/user-attachments/assets/a656eda9-a26e-41b3-9249-a7a4ffdd46f0
 | **Mistral** | Mistral 5 / NemoChonk Nano 95B · Mistral Small 3.1, 3.2 · Ministral 3 · Devstral |
 | **Liquid AI** | LFM3 1.7B · LFM2.5 (2.6B, 8B-A1B, 24B-A2B) |
 | **DeepSeek, GLM, Kimi** | DeepSeek V2, V3, R1 · GLM-4 to GLM-4.7, GLM-4.7-Flash · Kimi-K2 |
-| **And more** | Cohere Transcribe 2.0 🎤 · GigaChat 4 37B · Raon-1 mini · ZAYA1, ZAYA1.5 8B · Flint 1.1 40B · SenseNova Loop 9B · Relic-Y2K 20B · Spark X2.5, X2.6 · MiniCPM5 · Phi-3, 3.5, 4 · OLMo 2 · Bienenelfe · Xing4.0 · Inkling-2-Mini · Nanbeige4.3 · Ornith · RVN · Ternary-Bonsai |
+| **And more** | Cohere Transcribe 2.0 🎤 · GigaChat 4 37B · Raon-1 mini · ZAYA1, ZAYA1.5 8B · Flint 1.1 40B · SenseNova Loop 9B · Relic-Y2K 20B · Spark X2.5, X2.6 · MiniCPM5 · Phi-3, 3.5, 4 · OLMo 2 · Bienenelfe · Xing4.0 · Inkling-2-Mini, Neutrino-2 · Nanbeige4.3 · Ornith · RVN · Ternary-Bonsai |
 
 🖼️ image input · 🎤 audio input (Gemma 4: E2B, E4B and 12B)
 
@@ -81,6 +81,7 @@ RX 6700 XT, Vulkan backend, `ocak bench --prompt-tokens 512 --decode-tokens 64` 
 | Qwen3.5-4B Q4_K_M | 2.6 GiB | 2275 | 106 |
 | Gemma 4 E4B Q4_K_M | 4.6 GiB | 1893 | 90 |
 | gpt-oss-20b Q4_K_M (MoE) | 10.8 GiB | 1683 | 109 |
+| Neutrino-2 (26B MoE compressed to 1.5 bits) | 4.9 GiB | 1386 | 67 |
 | Ornith-1.5-9B Q4_K_M (with MTP, 2026-12-14) | 5.4 GiB | 1122 | 122 |
 | Xing4.0-29B-A4B IQ3_M (MoE) | 12.9 GiB | 1054 | 56 |
 | Nemotron-Labs-Cascade-3-30B-A3B IQ4_XS (MoE, VRAM + host) | 17.0 GiB | 1074 | 89 |
@@ -250,5 +251,5 @@ run `cargo build --release`.
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Release packages list the licences of the included Rust crates in
-`THIRD-PARTY-LICENSES.txt`.
+MIT — see [LICENSE](LICENSE). Code adapted from other projects is listed in [THIRD_PARTY.md](THIRD_PARTY.md). Release
+packages list the licences of the included Rust crates and of that code in `THIRD-PARTY-LICENSES.txt`.

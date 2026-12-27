@@ -46,7 +46,7 @@ flowchart TD
 | `ZayaVkExec`, `ZayaCpuExec` | `zaya1` | Vulkan / CPU reference |
 | `DeltaMlaVkExec`, `DeltaMlaCpuExec` | `gigachat4`, `raon1` | Vulkan (experts in VRAM, host memory or the file) / CPU reference |
 | `XingExec` | `xing4_0` | Vulkan (+ CPU for offloaded experts) |
-| `InklingExec` | `inkling2_loop` | Vulkan (+ host memory for experts that do not fit VRAM) |
+| `InklingExec` | `inkling2_loop`, also with the packed weights of Neutrino-2 (`neutrino/`) | Vulkan (+ host memory for experts that do not fit VRAM) |
 | `HipExec`, `XingHipExec`, `InklingHipExec` | dense / hybrid / MoE architectures with HIP support | HIP |
 | `CpuExec` | dense and hybrid models | CPU |
 

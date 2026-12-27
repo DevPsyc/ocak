@@ -4,8 +4,10 @@ mod attention;
 mod matmul;
 mod moe;
 mod ops;
+pub(crate) mod packed;
 use crate::*;
 use ash::vk;
+pub use packed::{PackedInput, TrellisBuffers};
 
 /// Most tokens per row `Recorder::canvas_sample` lists: those of at least probability `1 / CANVAS_LIST`.
 pub const CANVAS_LIST: u32 = 2048;

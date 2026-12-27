@@ -66,7 +66,7 @@ port; Ocak does not implement Ollama's `/api/*` endpoints).
 
 ## Request features
 
-**Chat templates.** ChatML (Qwen, LFM), Llama 3 and the native Xing and Inkling formats use
+**Chat templates.** ChatML (Qwen, LFM), Llama 3 and the native Xing and Inkling-2-Mini formats use
 built-in renderers. For every other model (Gemma, Phi, DeepSeek, GLM, Mistral, ...) the chat
 template stored in the GGUF is rendered with minijinja (`raise_exception`, `strftime_now` and
 Python string methods are available). If the template rejects a system message (Gemma 2), the
@@ -207,8 +207,8 @@ pre-fill stops at a token boundary of the model's own call text (for example `<t
 **JSON mode.** `response_format: {"type": "json_object"}` (or `json_schema`) constrains decoding to
 a valid JSON *object*; with `json_schema` the reply is constrained to the schema (see Structured output). ChatML models that can
 switch their reasoning off (Qwen, Ornith, MiniCPM, LFM3) answer directly; with other reasoning models the constraint starts after the reasoning block. Whitespace between JSON tokens and after the document is limited, so it cannot fill the reply up to `max_tokens`.
-gpt-oss reasons first (as set with `reasoning_effort`), and the constraint starts with its final answer. With tools in the
-request, thinking off means a short reasoning on gpt-oss and Muse Glimmer: they cannot call a tool from inside the answer.
+gpt-oss and the Inkling models reason first (as set with `reasoning_effort`), and the constraint starts with the final answer. With tools in the
+request, thinking off means a short reasoning on gpt-oss, Muse Glimmer and Neutrino-2: they cannot call a tool from inside the answer.
 
 **Cancellation.** Closing the connection cancels the generation (also when tools are in use).
 

@@ -335,7 +335,11 @@ fn render(out: &mut String, addr: &str, v: &Value, h: &History, now: Instant, w:
             }
             rows
         } else {
-            vec![("VRAM", f("vram_used_bytes"), v_tot), ("GTT ", f("gtt_used_bytes"), g_tot)]
+            let mut rows = vec![("VRAM", f("vram_used_bytes"), v_tot)];
+            if g_tot > 0.0 {
+                rows.push(("GTT ", f("gtt_used_bytes"), g_tot));
+            }
+            rows
         };
         for (label, used, total) in bars {
             let frac = used / total.max(1.0);
@@ -385,7 +389,7 @@ fn render(out: &mut String, addr: &str, v: &Value, h: &History, now: Instant, w:
     } else {
         let _ = writeln!(
             out,
-            "  {}No live GPU readings (they come from the amdgpu driver).{}",
+            "  {}No live GPU readings (available for AMD amdgpu and NVIDIA NVML).{}",
             p.dim, p.reset
         );
     }

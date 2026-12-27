@@ -438,6 +438,19 @@ async fn async_main(cli: Cli) -> Result<()> {
                     t.power_watts, t.temp_celsius, t.gpu_busy_percent
                 );
             }
+            if let Some(ng) = ocak_sysfs::discover_nvidia_gpu(None) {
+                let t = ng.telemetry();
+                println!("NVIDIA GPU ({}):", ng.name);
+                println!(
+                    "  VRAM: {:.2} / {:.2} GiB",
+                    t.vram_used_bytes as f64 / (1u64 << 30) as f64,
+                    t.vram_total_bytes as f64 / (1u64 << 30) as f64
+                );
+                println!(
+                    "  Power: {:.1} W | Temp: {:.1} °C | Busy: {}%",
+                    t.power_watts, t.temp_celsius, t.gpu_busy_percent
+                );
+            }
             match ocak_vk::VkContext::list_devices() {
                 Ok(devs) if !devs.is_empty() => {
                     let sel = ocak_vk::VkContext::selected_device_index(&devs);

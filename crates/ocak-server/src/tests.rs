@@ -1643,6 +1643,38 @@ async fn speech_refuses_a_model_that_does_not_speak() {
 }
 
 #[tokio::test]
+async fn transcription_rejects_bad_audio_before_loading_the_model() {
+    let dir = std::env::temp_dir().join(format!("ocak-bad-audio-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf_arch(&dir.join("whisper.gguf"), "whisper");
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    }));
+    let boundary = "----ocak-bad-audio";
+    let body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"bad.wav\"\r\n\
+         Content-Type: audio/wav\r\n\r\nnot audio\r\n--{boundary}--\r\n"
+    );
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/audio/transcriptions")
+        .header("host", "127.0.0.1")
+        .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+        .body(Body::from(body))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let body = String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).into_owned();
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("unreadable audio"), "{body}");
+    assert!(!body.contains("ASR load failed"), "{body}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn speech_models_with_a_chat_decoder_are_not_loaded_for_chat() {
     let dir = std::env::temp_dir().join(format!("ocak-asr-chat-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

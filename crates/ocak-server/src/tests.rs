@@ -86,6 +86,21 @@ async fn loopback_security_middleware_enforces_host_and_auth() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+
+    // So does every other route, whatever its prefix; only the web page and the liveness check are open.
+    for (method, uri, want) in [
+        ("POST", "/rerank", StatusCode::UNAUTHORIZED),
+        ("POST", "/v2/rerank", StatusCode::UNAUTHORIZED),
+        ("GET", "/v1/models", StatusCode::UNAUTHORIZED),
+        ("GET", "/models", StatusCode::UNAUTHORIZED),
+        ("POST", "/models/load", StatusCode::UNAUTHORIZED),
+        ("POST", "/models/unload", StatusCode::UNAUTHORIZED),
+        ("GET", "/", StatusCode::OK),
+        ("GET", "/ui", StatusCode::OK),
+        ("GET", "/health", StatusCode::OK),
+    ] {
+        assert_eq!(call(&app, method, uri, None).await.0, want, "{method} {uri}");
+    }
 }
 
 use axum::body::Body;
@@ -1073,6 +1088,59 @@ async fn preset_alias_names_a_model() {
             "{ini}: {conflicts:?}"
         );
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn router_model_routes_as_in_llama_cpp() {
+    let dir = std::env::temp_dir().join(format!("ocak-router-models-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["alpha-Q4", "beta-Q4", "mmproj-beta"] {
+        tiny_gguf(&dir.join(format!("{name}.gguf")));
+    }
+    let presets_path = dir.join("custom.ini");
+    std::fs::write(&presets_path, "[beta-Q4]\nalias = tiny\n").unwrap();
+    let state = AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        presets_path,
+        backend: BackendKind::CpuAvx2,
+        ..Default::default()
+    });
+    let app = build_router(state.clone());
+    let set = async |s| state.governor.lock().await.set_state("beta-Q4", 0, s, Instant::now());
+    let status = async || {
+        let (st, body) = call(&app, "GET", "/models", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let list: Value = serde_json::from_str(&body).unwrap();
+        let models = list["data"].as_array().unwrap();
+        assert_eq!(models.len(), 2, "a projector is not a model");
+        models.iter().find(|m| m["id"] == "beta-Q4").unwrap()["status"]["value"].clone()
+    };
+    let post = async |op: &str, model: &str| {
+        let (st, body) = call(&app, "POST", &format!("/models/{op}"), Some(json!({ "model": model }))).await;
+        (st.as_u16(), body)
+    };
+    // Only a whole id or alias names a model here: not a part, another case, a projector or nothing.
+    for name in ["beta", "BETA-Q4", "mmproj-beta", ""] {
+        assert_eq!(post("load", name).await.0, 404, "{name}");
+        assert_eq!(post("unload", name).await.0, 400, "{name}");
+    }
+    assert_eq!(status().await, "unloaded");
+    let (st, body) = post("unload", "beta-Q4").await;
+    assert!(st == 400 && body.contains("not running"), "{body}");
+    // The file has no weights: the reason comes back, and the model is not left loading.
+    let (st, body) = post("load", "tiny").await;
+    assert!(st == 500 && body.contains("\"message\""), "{body}");
+    assert_eq!(status().await, "unloaded");
+    set(ModelResidencyState::Loading).await;
+    assert_eq!(status().await, "loading");
+    set(ModelResidencyState::ActiveGpu).await;
+    assert_eq!(status().await, "loaded");
+    let (st, body) = post("load", "beta-Q4").await;
+    assert!(st == 400 && body.contains("already running"), "{body}");
+    assert_eq!(post("unload", "tiny").await, (200, "{\"success\":true}".into()));
+    assert_eq!(status().await, "unloaded");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

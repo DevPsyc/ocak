@@ -3211,7 +3211,9 @@ impl Qwen4VkExec {
         };
         if (cache_bias > 0.0 || miss_skip > 0.0 || k_active > 0) && !grouped {
             if let Some(c) = &e.cache {
-                rec.moe_topk_softmax_cecar_batch(&b.router, &b.top_ids, &b.top_w, n_exp, n_used, 1.0, &c.state, cache_bias, miss_skip, k_active, bt);
+                rec.moe_topk_softmax_cecar_batch(
+                    &b.router, &b.top_ids, &b.top_w, n_exp, n_used, 1.0, &c.state, cache_bias, miss_skip, k_active, bt,
+                );
             } else {
                 rec.moe_topk_softmax_batch(&b.router, &b.top_ids, &b.top_w, n_exp, n_used, 1.0, None, bt);
             }
@@ -3362,7 +3364,11 @@ impl Qwen4VkExec {
                 // Uncached layer: the shared expert's down projection ran with the gate/up matvecs.
                 rec.mul_head_sigmoid_batch(&b.sh_out, &b.sg, 1, l.down_sh.m, bt);
             }
-            let swiglu_len = if bt == 1 && n_run < n_used { n_run * n_ffe } else { bt * n_used * n_ffe };
+            let swiglu_len = if bt == 1 && n_run < n_used {
+                n_run * n_ffe
+            } else {
+                bt * n_used * n_ffe
+            };
             rec.swiglu(&b.e_gate, 0, &b.e_up, 0, &b.e_act, 0, swiglu_len);
             rec.barrier();
             for t in 0..bt {

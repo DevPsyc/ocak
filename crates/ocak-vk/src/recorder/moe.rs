@@ -61,7 +61,15 @@ impl<'a> Recorder<'a> {
         batch: u32,
     ) {
         assert!(n_exp <= 256 && n_used <= n_exp, "moe_topk supports up to 256 experts");
-        let pc = [n_exp, n_used, scale.to_bits(), 2u32, cache_bias.to_bits(), miss_skip.to_bits(), k_active];
+        let pc = [
+            n_exp,
+            n_used,
+            scale.to_bits(),
+            2u32,
+            cache_bias.to_bits(),
+            miss_skip.to_bits(),
+            k_active,
+        ];
         self.dispatch_raw(
             &self.ctx.pipelines.moe_topk_softmax,
             &[logits.buf, ids.buf, weights.buf, cache_state.buf],

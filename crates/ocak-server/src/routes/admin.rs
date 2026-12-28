@@ -5,6 +5,7 @@ use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
+use ocak_sysfs::ModelResidencyState;
 use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -74,6 +75,15 @@ pub(crate) async fn ocak_sleep(State(st): State<Arc<AppState>>, AxPath(id): AxPa
     };
     st.sleep_model(&entry.id).await;
     Json(json!({ "status": "warm_sleep", "model": entry.id })).into_response()
+}
+
+/// llama.cpp's name for a model's state.
+fn router_status(residency: ModelResidencyState) -> &'static str {
+    match residency {
+        ModelResidencyState::Loading => "loading",
+        ModelResidencyState::ActiveGpu | ModelResidencyState::CoResident => "loaded",
+        ModelResidencyState::ColdCatalog | ModelResidencyState::WarmSleep => "unloaded",
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -255,6 +265,7 @@ pub(crate) async fn list_models(State(st): State<Arc<AppState>>) -> Json<Value> 
                 "aliases": m.aliases,
                 "object": "model",
                 "owned_by": "ocak",
+                "status": { "value": router_status(m.residency) },
                 "ocak": {
                     "arch": m.arch,
                     "quant": m.quant,

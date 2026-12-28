@@ -92,6 +92,7 @@ async fn loopback_security_middleware_enforces_host_and_auth() {
         ("POST", "/rerank", StatusCode::UNAUTHORIZED),
         ("POST", "/v2/rerank", StatusCode::UNAUTHORIZED),
         ("GET", "/v1/models", StatusCode::UNAUTHORIZED),
+        ("GET", "/models", StatusCode::UNAUTHORIZED),
         ("GET", "/", StatusCode::OK),
         ("GET", "/ui", StatusCode::OK),
         ("GET", "/health", StatusCode::OK),
@@ -1085,6 +1086,40 @@ async fn preset_alias_names_a_model() {
             "{ini}: {conflicts:?}"
         );
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn router_model_routes_as_in_llama_cpp() {
+    let dir = std::env::temp_dir().join(format!("ocak-router-models-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["alpha-Q4", "beta-Q4", "mmproj-beta"] {
+        tiny_gguf(&dir.join(format!("{name}.gguf")));
+    }
+    let presets_path = dir.join("custom.ini");
+    std::fs::write(&presets_path, "[beta-Q4]\nalias = tiny\n").unwrap();
+    let state = AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        presets_path,
+        backend: BackendKind::CpuAvx2,
+        ..Default::default()
+    });
+    let app = build_router(state.clone());
+    let set = async |s| state.governor.lock().await.set_state("beta-Q4", 0, s, Instant::now());
+    let status = async || {
+        let (st, body) = call(&app, "GET", "/models", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let list: Value = serde_json::from_str(&body).unwrap();
+        let models = list["data"].as_array().unwrap();
+        assert_eq!(models.len(), 2, "a projector is not a model");
+        models.iter().find(|m| m["id"] == "beta-Q4").unwrap()["status"]["value"].clone()
+    };
+    assert_eq!(status().await, "unloaded");
+    set(ModelResidencyState::Loading).await;
+    assert_eq!(status().await, "loading");
+    set(ModelResidencyState::ActiveGpu).await;
+    assert_eq!(status().await, "loaded");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

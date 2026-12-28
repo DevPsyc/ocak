@@ -9,6 +9,14 @@ use ocak_gguf::GgufFile;
 use ocak_vk::{Buffer, VkContext, WType};
 use std::sync::Arc;
 
+/// `(OCAK_EXPERT_K_ACTIVE, OCAK_EXPERT_K_ACTIVE_MIN_LAYER)`: from that layer on, only the first so many of a token's
+/// experts run (0 = all).
+fn active_experts() -> (u32, usize) {
+    static V: std::sync::OnceLock<(u32, usize)> = std::sync::OnceLock::new();
+    let read = |name| std::env::var(name).ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+    *V.get_or_init(|| (read("OCAK_EXPERT_K_ACTIVE"), read("OCAK_EXPERT_K_ACTIVE_MIN_LAYER") as usize))
+}
+
 /// `(OCAK_CACHE_ROUTE_BIAS, OCAK_MISS_SKIP_THRESH)`, 0 = off: see `moe_topk_softmax_cecar_batch`.
 fn cache_routing() -> (f32, f32) {
     static V: std::sync::OnceLock<(f32, f32)> = std::sync::OnceLock::new();
@@ -3186,10 +3194,16 @@ impl Qwen4VkExec {
         }
         let grouped = !multi && Self::grouped_for(e, bt);
         let (cache_bias, miss_skip) = cache_routing();
-        if (cache_bias > 0.0 || miss_skip > 0.0) && !grouped {
+        let (k_max, k_from) = active_experts();
+        let k_active = if k_max < n_used && il >= k_from && !grouped && e.cache.is_some() {
+            k_max
+        } else {
+            0
+        };
+        if (cache_bias > 0.0 || miss_skip > 0.0 || k_active > 0) && !grouped {
             if let Some(c) = &e.cache {
                 rec.moe_topk_softmax_cecar_batch(
-                    &b.router, &b.top_ids, &b.top_w, n_exp, n_used, 1.0, &c.state, cache_bias, miss_skip, bt,
+                    &b.router, &b.top_ids, &b.top_w, n_exp, n_used, 1.0, &c.state, cache_bias, miss_skip, k_active, bt,
                 );
             } else {
                 rec.moe_topk_softmax_batch(&b.router, &b.top_ids, &b.top_w, n_exp, n_used, 1.0, None, bt);
@@ -3301,6 +3315,7 @@ impl Qwen4VkExec {
                 Some(c) => (&b.cache_ids, &c.bufs[0], &c.bufs[1], &c.bufs[2]),
                 None => (&b.top_ids, &e.gate.buf, &e.up.buf, &e.down.buf),
             };
+            let n_run = if k_active > 0 { k_active } else { n_used };
             for t in 0..bt {
                 let y_off = (t * n_used * n_ffe) as u64;
                 let x_off = (t * ne) as u64;
@@ -3309,7 +3324,7 @@ impl Qwen4VkExec {
                     wg,
                     ids,
                     t * n_used,
-                    n_used,
+                    n_run,
                     &b.mixed,
                     x_off,
                     0,
@@ -3324,7 +3339,7 @@ impl Qwen4VkExec {
                     wu,
                     ids,
                     t * n_used,
-                    n_used,
+                    n_run,
                     &b.mixed,
                     x_off,
                     0,
@@ -3340,7 +3355,8 @@ impl Qwen4VkExec {
                 // Uncached layer: the shared expert's down projection ran with the gate/up matvecs.
                 rec.mul_head_sigmoid_batch(&b.sh_out, &b.sg, 1, l.down_sh.m, bt);
             }
-            rec.swiglu(&b.e_gate, 0, &b.e_up, 0, &b.e_act, 0, bt * n_used * n_ffe);
+            let rows = if bt == 1 { n_run } else { bt * n_used };
+            rec.swiglu(&b.e_gate, 0, &b.e_up, 0, &b.e_act, 0, rows * n_ffe);
             rec.barrier();
             for t in 0..bt {
                 let a_off = (t * n_used * n_ffe) as u64;
@@ -3349,7 +3365,7 @@ impl Qwen4VkExec {
                     wd,
                     ids,
                     t * n_used,
-                    n_used,
+                    n_run,
                     &b.e_act,
                     a_off,
                     n_ffe,

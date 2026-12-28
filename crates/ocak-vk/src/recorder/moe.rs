@@ -32,7 +32,7 @@ impl<'a> Recorder<'a> {
         batch: u32,
     ) {
         assert!(n_exp <= 256 && n_used <= n_exp, "moe_topk supports up to 256 experts");
-        let pc = [n_exp, n_used, scale.to_bits(), expert_scale.is_some() as u32, 0u32, 0u32];
+        let pc = [n_exp, n_used, scale.to_bits(), expert_scale.is_some() as u32, 0u32, 0u32, 0u32];
         self.dispatch_raw(
             &self.ctx.pipelines.moe_topk_softmax,
             &[logits.buf, ids.buf, weights.buf, expert_scale.unwrap_or(logits).buf],
@@ -43,9 +43,9 @@ impl<'a> Recorder<'a> {
         );
     }
 
-    /// CECAR + CASE cache-aware softmax router: biases resident experts by `cache_bias` during top-k selection,
-    /// and skips low-contribution cold experts (weight < `miss_skip`, rank >= max(4, k/2)) with zero PCIe fill.
-    /// Final renormalized weights always come from original unmodified logits.
+    /// Softmax router that knows the expert cache: `cache_bias` favours resident experts in the top-k selection,
+    /// `miss_skip` drops experts that are not resident and weigh less (rank >= max(4, k/2)), and `k_active` > 0 keeps
+    /// only the first so many. The weights come from the unbiased logits; experts dropped by `k_active` keep their share.
     #[allow(clippy::too_many_arguments)]
     pub fn moe_topk_softmax_cecar_batch(
         &mut self,
@@ -58,10 +58,19 @@ impl<'a> Recorder<'a> {
         cache_state: &Buffer,
         cache_bias: f32,
         miss_skip: f32,
+        k_active: u32,
         batch: u32,
     ) {
         assert!(n_exp <= 256 && n_used <= n_exp, "moe_topk supports up to 256 experts");
-        let pc = [n_exp, n_used, scale.to_bits(), 2u32, cache_bias.to_bits(), miss_skip.to_bits()];
+        let pc = [
+            n_exp,
+            n_used,
+            scale.to_bits(),
+            2u32,
+            cache_bias.to_bits(),
+            miss_skip.to_bits(),
+            k_active,
+        ];
         self.dispatch_raw(
             &self.ctx.pipelines.moe_topk_softmax,
             &[logits.buf, ids.buf, weights.buf, cache_state.buf],

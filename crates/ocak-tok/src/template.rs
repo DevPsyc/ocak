@@ -997,13 +997,16 @@ pub fn resolve_template(
     // ZAYA1.5 (`<zyphra_tool_call>`): always a system turn, and tools in an XML layout of its own.
     // Phi-4 (`<|im_sep|>`): a separator token instead of the newline after the role, and nothing between turns.
     // Neutrino-2 (`suppress_thinking`): Inkling's layout with a system turn of its own, and a switch for thinking.
-    const OWN: [&str; 6] = [
+    // LFM3 (`<additional_tools>`): every reply after a `<think>` block, empty without thinking, and tools without
+    // instructions, called in XML.
+    const OWN: [&str; 7] = [
         "Reasoning effort is set to",
         "truncate_history_thinking",
         "macro xml_enc(",
         "<zyphra_tool_call>",
         "<|im_sep|>",
         "suppress_thinking",
+        "<additional_tools>",
     ];
     let own_template = chat_template.is_some_and(|t| OWN.iter().any(|m| t.contains(m)));
     if !own_template && !matches!(fam, TemplateFamily::Zephyr | TemplateFamily::Llama2 | TemplateFamily::Raw) {

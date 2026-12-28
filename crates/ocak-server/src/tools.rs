@@ -84,7 +84,10 @@ impl ToolDialect {
             Some(Self::Xing)
         } else if t.contains("<function name=") && t.contains("<param name=") {
             Some(Self::MiniCpm5)
-        } else if t.contains("truncate_history_thinking") && t.contains("<function=example_function_name>") {
+        } else if (t.contains("truncate_history_thinking") && t.contains("<function=example_function_name>"))
+            || (t.contains("<additional_tools>") && t.contains("<function="))
+        {
+            // The second one is LFM3.
             Some(Self::Qwen4)
         } else if t.contains("<|start_of_role|>") && t.contains("<tool_call>") {
             Some(Self::Granite)
@@ -835,7 +838,36 @@ fn qwen35_history_layout(out: &mut [ChatMessage], reasoning: &[(usize, String)])
     }
 }
 
-/// Parses `<tool_call>...</tool_call>` blocks from model output, returning `(remaining_text, tool_calls)`.
+/// Languages of code fences that models put around tool calls.
+const FENCE_LANGS: [&str; 4] = ["", "xml", "json", "tool_call"];
+
+/// Removes the code fences that have nothing left in them once the calls are gone. A fence that the reply ends in
+/// counts too.
+fn drop_empty_fences(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out: Vec<&str> = Vec::with_capacity(lines.len());
+    let mut open = false;
+    let mut i = 0;
+    while i < lines.len() {
+        let fence = lines[i].trim().strip_prefix("```");
+        if !open && fence.is_some_and(|l| FENCE_LANGS.contains(&l)) {
+            let next = (i + 1..lines.len()).find(|&j| !lines[j].trim().is_empty());
+            match next {
+                Some(j) if lines[j].trim() == "```" => {
+                    i = j + 1;
+                    continue;
+                }
+                None => break,
+                _ => {}
+            }
+        }
+        open ^= fence.is_some();
+        out.push(lines[i]);
+        i += 1;
+    }
+    out.join("\n").trim().to_string()
+}
+
 /// Streams answer text up to the first `<tool_call>` tag when tools are enabled: text that could
 /// be the start of the tag is held back, nothing after the tag is streamed (tool calls are parsed
 /// from the full text at the end). Without tools it passes everything through.
@@ -853,6 +885,10 @@ impl ToolCallGate {
                 let mut tags = vec![dialect.open_tag().to_string()];
                 if matches!(dialect, ToolDialect::QwenXml | ToolDialect::Qwen4 | ToolDialect::Zyphra) {
                     tags.push("<function=".to_string());
+                }
+                // A code fence around a call goes with it (Phi-4-mini).
+                for lang in FENCE_LANGS {
+                    tags.push(format!("```{lang}\n{}", dialect.open_tag()));
                 }
                 ocak_engine::stop::StopFilter::new(&tags)
             }),
@@ -1989,6 +2025,9 @@ pub fn parse_tool_calls(text: &str, id_prefix: &str, dialect: ToolDialect, tools
         ToolDialect::Gemma4 => parse_tagged(text, "<|tool_call>", "<tool_call|>", &|b| parse_gemma_call(b, id_prefix)),
     };
     enforce_strict_calls(&mut calls, tools);
+    if !calls.is_empty() && clean.contains("```") {
+        return (drop_empty_fences(&clean), calls);
+    }
     (clean, calls)
 }
 
@@ -2711,6 +2750,31 @@ mod tests {
         assert_eq!(calls[0].arguments, json!({"command": "echo \"a < b\"\n1", "n": [1, 2]}));
         assert_eq!((calls[1].name.as_str(), &calls[1].arguments), ("now", &json!({})));
         assert_eq!(ToolDialect::for_model(TemplateFamily::Jinja, "gigachat4"), ToolDialect::Gcml);
+    }
+
+    #[test]
+    fn code_fences_around_calls_go_away() {
+        let call = "<tool_call>\n{\"name\": \"f\", \"arguments\": {}}\n</tool_call>";
+        for (text, want) in [
+            (format!("```xml\n{call}\n```"), ""),
+            (format!("```xml\n{call}\n{call}\n```"), ""),
+            (format!("Sure:\n\n```\n{call}"), "Sure:"),
+            (format!("```json\n{{}}\n```\n{call}"), "```json\n{}\n```"),
+            (format!("```\na\n```\n\n```\nb\n```\n{call}"), "```\na\n```\n\n```\nb\n```"),
+        ] {
+            let (clean, calls) = parse_tool_calls(&text, "c", ToolDialect::Hermes, &[]);
+            assert_eq!((clean.as_str(), calls.is_empty()), (want, false), "{text}");
+            // The stream, one character at a time, sends the same text.
+            let mut gate = ToolCallGate::new(true, ToolDialect::Hermes);
+            let mut sent: String = text.chars().map(|ch| gate.push(&ch.to_string())).collect();
+            sent += &gate.flush();
+            sent += gate.unstreamed(&clean);
+            assert_eq!(sent.trim(), want, "{text}");
+        }
+        // Without a call, an empty fence is the answer.
+        assert_eq!(parse_tool_calls("```\n```", "c", ToolDialect::Hermes, &[]).0, "```\n```");
+        let lfm3 = "<|im_start|>{{ '<tool_call>\n<function=' }}<additional_tools>";
+        assert_eq!(ToolDialect::from_template(Some(lfm3)), Some(ToolDialect::Qwen4));
     }
 
     #[test]

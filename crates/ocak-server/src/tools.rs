@@ -250,14 +250,13 @@ impl ToolChoice {
         }
     }
 
-    /// Checks that a named tool exists among the declared tools.
+    /// Checks that a forced choice has declared tools to choose from, and that a named tool exists.
     pub fn validate(&self, tools: &[ToolDef]) -> Result<(), String> {
-        if let Self::Named(name) = self {
-            if !tools.iter().any(|t| &t.name == name) {
-                return Err(format!("tool_choice refers to unknown tool `{name}`"));
-            }
+        match self {
+            Self::Required if tools.is_empty() => Err("tool_choice requires at least one tool".into()),
+            Self::Named(name) if !tools.iter().any(|t| &t.name == name) => Err(format!("tool_choice refers to unknown tool `{name}`")),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// Assistant-turn prefill that forces the call when the reply starts with the answer (not

@@ -23,7 +23,7 @@ pub struct BatchJob {
     pub greq: GenRequest,
     pub token_tx: Option<mpsc::Sender<String>>,
     /// Per-token log-probabilities for streaming requests with `GenRequest::logprobs`. Sent as the
-    /// engine produces them (single-slot decode: all at the end). Unbounded: at most `max_tokens` entries.
+    /// engine produces them. Unbounded: at most `max_tokens` entries.
     pub lp_tx: Option<mpsc::UnboundedSender<TokenLogprob>>,
     pub done_tx: oneshot::Sender<Result<GenResult, String>>,
 }
@@ -41,8 +41,19 @@ type JobParts = (
     GenRequest,
     Option<mpsc::Sender<String>>,
     Option<mpsc::UnboundedSender<TokenLogprob>>,
+    usize,
     oneshot::Sender<Result<GenResult, String>>,
 );
+
+/// Sends the log-probabilities after the first `sent` ones.
+fn send_logprobs(tx: &Option<mpsc::UnboundedSender<TokenLogprob>>, all: &[TokenLogprob], sent: &mut usize) {
+    if let (Some(tx), Some(new)) = (tx, all.get(*sent..)) {
+        for l in new {
+            let _ = tx.send(l.clone());
+        }
+        *sent = all.len();
+    }
+}
 
 /// The GPU went away: the caller drops the engine.
 struct DeviceLost;
@@ -129,10 +140,11 @@ impl BatchCoordinator {
         engine: &mut NativeEngine,
         model: &str,
         hand_over: bool,
-        (greq, mut token_tx, lp_tx, done_tx): JobParts,
+        (greq, mut token_tx, lp_tx, mut lp_sent, done_tx): JobParts,
         slot: Option<ActiveSlot>,
     ) -> Result<Option<LiveJob>, DeviceLost> {
-        let on_chunk = |_: u32, piece: &str| {
+        let on_chunk = |_: u32, piece: &str, lps: &[TokenLogprob]| {
+            send_logprobs(&lp_tx, lps, &mut lp_sent);
             if piece.is_empty() {
                 return !token_tx.as_ref().map_or(done_tx.is_closed(), |tx| tx.is_closed());
             }
@@ -162,7 +174,7 @@ impl BatchCoordinator {
                     greq,
                     token_tx,
                     lp_tx,
-                    lp_sent: 0,
+                    lp_sent,
                     done_tx,
                 }))
             }
@@ -177,10 +189,8 @@ impl BatchCoordinator {
                 .fetch_add((gr.timings.prompt_n + gr.timings.cache_n) as u64, Ordering::Relaxed);
         }
         let lost = res.as_ref().err().is_some_and(|e| e.is_device_lost());
-        if let (Some(tx), Ok(gr)) = (&lp_tx, &res) {
-            for l in &gr.logprobs {
-                let _ = tx.send(l.clone());
-            }
+        if let Ok(gr) = &res {
+            send_logprobs(&lp_tx, &gr.logprobs, &mut lp_sent);
         }
         self.job_active.store(false, Ordering::Release);
         let _ = done_tx.send(res.map_err(|e| e.to_string()));
@@ -408,7 +418,7 @@ impl BatchCoordinator {
                     &mut active.engine,
                     &target_model,
                     hand_over,
-                    (greq, token_tx, lp_tx, done_tx),
+                    (greq, token_tx, lp_tx, 0, done_tx),
                     None,
                 ) {
                     Ok(Some(job)) => live.push(job),
@@ -574,7 +584,7 @@ impl BatchCoordinator {
                     && !self.waiting(&target_model, text_only)
                 {
                     if let Some(lj) = live.pop() {
-                        let parts = (lj.greq, lj.token_tx, lj.lp_tx, lj.done_tx);
+                        let parts = (lj.greq, lj.token_tx, lj.lp_tx, lj.lp_sent, lj.done_tx);
                         match self.run_solo(&st, &mut active.engine, &target_model, hand_over, parts, Some(lj.slot)) {
                             Ok(Some(job)) => live.push(job),
                             Ok(None) => {}
@@ -697,12 +707,7 @@ impl BatchCoordinator {
                         for ((slot, (token_tx, done_tx, lp_tx, mut lp_sent, greq)), is_done) in
                             slots_tmp.into_iter().zip(metas).zip(done_flags)
                         {
-                            if let Some(tx) = &lp_tx {
-                                for l in &slot.logprobs()[lp_sent..] {
-                                    let _ = tx.send(l.clone());
-                                }
-                                lp_sent = slot.logprobs().len();
-                            }
+                            send_logprobs(&lp_tx, slot.logprobs(), &mut lp_sent);
                             if is_done {
                                 let gr = active.engine.close_slot(slot);
                                 st.tokens_generated_total

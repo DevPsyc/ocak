@@ -209,7 +209,7 @@ pub struct GenRequest {
     /// With `json_mode`: constrain the output to this JSON Schema (see `ocak_tok::SchemaGrammar`).
     pub json_schema: Option<std::sync::Arc<serde_json::Value>>,
     /// `Some(k)`: record the log-probability of every generated token and its `k` most likely
-    /// alternatives (OpenAI `logprobs` / `top_logprobs`). Turns speculative decoding off for the request.
+    /// alternatives (OpenAI `logprobs` / `top_logprobs`).
     pub logprobs: Option<usize>,
     pub thinking: Option<ThinkingCfg>,
     /// Vision-encoder outputs, one per `<|image_pad|>` marker in the prompt (in order). The marker expands to
@@ -331,7 +331,7 @@ pub struct NativeEngine {
     verify_stop_rollbacks: usize,
     prompt_lookup: bool,
     /// Which prompt-lookup drafts are worth a verify on this model.
-    lookup_gate: LookupGate,
+    lookup_gates: [LookupGate; 2],
     /// Times the drafts of a model that drafts for itself (`Executor::self_draft`).
     self_gate: crate::draft_gate::DraftGate,
     /// Drafted tokens per verify whose state is reserved (speculative decoding limit).
@@ -772,7 +772,7 @@ impl NativeEngine {
             verify_stop_rollbacks: 0,
             verify_cap,
             prompt_lookup: std::env::var("OCAK_PROMPT_LOOKUP").map(|v| v != "0").unwrap_or(true),
-            lookup_gate: LookupGate::default(),
+            lookup_gates: Default::default(),
             self_gate: Default::default(),
             draft,
             #[cfg(feature = "vulkan")]
@@ -828,8 +828,7 @@ impl NativeEngine {
         // A draft model or a DFlash drafter also lives on the single-request path (they only exist in `generate`).
         let drafter = self.draft.is_some() || self.has_dflash();
         // So do prompt lookup and a model's own drafts. An image request would not move to a slot from there.
-        let lookup =
-            (self.prompt_lookup || self.exec.self_drafts() > 0) && self.verify_cap > 0 && req.logprobs.is_none() && req.images.is_empty();
+        let lookup = (self.prompt_lookup || self.exec.self_drafts() > 0) && self.verify_cap > 0 && req.images.is_empty();
         (self.cfg.is_hybrid || drafter || lookup) && solo
     }
 
@@ -1193,7 +1192,7 @@ impl NativeEngine {
         };
         let _ = self.exec.set_rope_delta(0);
         self.kept_logits = Some(Vec::new());
-        let r = self.generate_impl(&req, Some(tokens), |_, _| true, None);
+        let r = self.generate_impl(&req, Some(tokens), |_, _, _| true, None);
         let logits = self.kept_logits.take().unwrap_or_default();
         r?;
         Ok(logits)

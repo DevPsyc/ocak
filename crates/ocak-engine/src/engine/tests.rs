@@ -1217,6 +1217,10 @@ fn hand_over_to_slot_matches_uninterrupted_run() {
         let cases = [
             mk(&list, 0.0, &[]),
             mk(&list, 0.8, &[]),
+            GenRequest {
+                logprobs: Some(2),
+                ..mk(&list, 0.0, &[])
+            },
             mk("def fibonacci(n):\n    \"\"\"Return the n-th number.\"\"\"\n", 0.0, &["return"]),
         ];
         for (c, req) in cases.iter().enumerate() {
@@ -1229,7 +1233,7 @@ fn hand_over_to_slot_matches_uninterrupted_run() {
                 let g = eng
                     .generate_yielding(
                         req,
-                        |_, p| {
+                        |_, p, _| {
                             streamed.borrow_mut().push_str(p);
                             calls.set(calls.get() + 1);
                             true
@@ -1253,6 +1257,8 @@ fn hand_over_to_slot_matches_uninterrupted_run() {
                 };
                 let at = format!("{model}, case {c}, after {after}");
                 assert_eq!(got.tokens, want.tokens, "tokens: {at}");
+                let ids = |r: &super::GenResult| r.logprobs.iter().map(|l| l.token).collect::<Vec<_>>();
+                assert_eq!(ids(&got), ids(&want), "log-probabilities: {at}");
                 assert_eq!(got.text, want.text, "text: {at}");
                 assert_eq!(*streamed.borrow(), want.text, "streamed: {at}");
                 assert_eq!(got.finish_reason, want.finish_reason, "finish: {at}");
@@ -1267,7 +1273,7 @@ fn hand_over_to_slot_matches_uninterrupted_run() {
             eng.clear_kv();
             let streamed = std::cell::RefCell::new(String::new());
             let calls = std::cell::Cell::new(0usize);
-            let mut on = |_: u32, p: &str| {
+            let mut on = |_: u32, p: &str, _: &[super::TokenLogprob]| {
                 streamed.borrow_mut().push_str(p);
                 calls.set(calls.get() + 1);
                 true
@@ -1281,7 +1287,7 @@ fn hand_over_to_slot_matches_uninterrupted_run() {
                 let mut slots = vec![s];
                 let mut done = false;
                 for _ in 0..4 {
-                    done = eng.step_slots(&mut slots, |_, t, p| on(t, p)).unwrap()[0];
+                    done = eng.step_slots(&mut slots, |_, t, p| on(t, p, &[])).unwrap()[0];
                     if done {
                         break;
                     }
@@ -1289,7 +1295,7 @@ fn hand_over_to_slot_matches_uninterrupted_run() {
                 let s = slots.remove(0);
                 if done || !eng.can_resume_solo(&s, req) {
                     let mut slots = vec![s];
-                    while !eng.step_slots(&mut slots, |_, t, p| on(t, p)).unwrap()[0] {}
+                    while !eng.step_slots(&mut slots, |_, t, p| on(t, p, &[])).unwrap()[0] {}
                     break eng.close_slot(slots.remove(0));
                 }
                 back += 1;
@@ -1298,6 +1304,11 @@ fn hand_over_to_slot_matches_uninterrupted_run() {
             };
             assert_eq!(got.tokens, want.tokens, "{model}: tokens after going back and forth");
             assert_eq!(got.text, want.text, "{model}: text after going back and forth");
+            assert_eq!(
+                got.logprobs.len(),
+                want.logprobs.len(),
+                "{model}: log-probabilities after going back and forth"
+            );
             assert_eq!(*streamed.borrow(), want.text, "{model}: streamed text after going back and forth");
         }
         eprintln!("{model}: {back} returns to the single-request path");
@@ -1306,7 +1317,7 @@ fn hand_over_to_slot_matches_uninterrupted_run() {
         let next = mk(&format!("{list}{}", eng.generate(&cases[0], |_, _| true).unwrap().text), 0.0, &[]);
         let want = eng.generate(&next, |_, _| true).unwrap();
         eng.clear_kv();
-        let Generated::Slot(first) = eng.generate_yielding(&cases[0], |_, _| true, &|| true).unwrap() else {
+        let Generated::Slot(first) = eng.generate_yielding(&cases[0], |_, _, _| true, &|| true).unwrap() else {
             panic!("did not yield");
         };
         let mut slots = vec![*first, eng.open_slot(mk("Once upon a time", 0.0, &[])).unwrap()];

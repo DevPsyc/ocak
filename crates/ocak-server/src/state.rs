@@ -161,6 +161,13 @@ pub(crate) fn engine_kind_for(e: &CatalogEntry) -> &'static str {
     }
 }
 
+fn speech_cannot_chat(entry: &CatalogEntry) -> String {
+    format!(
+        "`{}` turns speech into text and cannot chat; send audio to /v1/audio/transcriptions",
+        entry.id
+    )
+}
+
 /// `--sleep-idle-seconds` unless set, and what replaces it on an APU running on battery.
 const DEFAULT_SLEEP_SECS: u64 = 120;
 const BATTERY_SLEEP_SECS: u64 = 30;
@@ -690,9 +697,7 @@ impl AppState {
                 // A part of a name means a chat model when there is one.
                 catalog
                     .iter()
-                    .filter(|e| {
-                        !is_speech_arch(&e.arch) && !is_tts_arch(&e.arch) && !is_encoder_arch(&e.arch) && !e.is_reranker && !e.is_decision
-                    })
+                    .filter(|e| !e.is_speech() && !is_tts_arch(&e.arch) && !is_encoder_arch(&e.arch) && !e.is_reranker && !e.is_decision)
                     .find(hit)
                     .or_else(|| catalog.iter().find(hit))
             })
@@ -1010,11 +1015,8 @@ impl AppState {
     }
 
     pub async fn ensure_native(&self, entry: &CatalogEntry) -> Result<(ocak_tok::TemplateFamily, bool), String> {
-        if is_speech_arch(&entry.arch) {
-            return Err(format!(
-                "`{}` turns speech into text and cannot chat; send audio to /v1/audio/transcriptions",
-                entry.id
-            ));
+        if entry.is_speech() {
+            return Err(speech_cannot_chat(entry));
         }
         // Fast lock-free check so concurrent requests can join the continuous batcher immediately!
         let fast = self.active_meta.read().unwrap().clone();
@@ -1168,6 +1170,9 @@ impl AppState {
     }
 
     pub async fn ensure_bridge(&self, entry: &CatalogEntry) -> Result<String, String> {
+        if entry.is_speech() {
+            return Err(speech_cannot_chat(entry));
+        }
         if entry.is_encoder() {
             return Err(format!(
                 "`{}` cannot chat; it is for /v1/{}",

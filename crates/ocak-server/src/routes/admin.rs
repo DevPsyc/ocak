@@ -55,8 +55,11 @@ async fn load_model(st: &Arc<AppState>, entry: &CatalogEntry) -> Result<(), Stri
         tokio::task::spawn_blocking(move || st.with_encoder(&entry, |_| Ok(())))
             .await
             .unwrap_or_else(|e| Err(e.to_string()))
-    } else if ocak_gguf::catalog::is_speech_arch(&entry.arch) {
-        st.ensure_asr(entry, None).await
+    } else if entry.is_speech() {
+        let mmproj = (!ocak_gguf::catalog::is_speech_arch(&entry.arch))
+            .then(|| ocak_engine::audio::asr::find_mmproj(&entry.path))
+            .flatten();
+        st.ensure_asr(entry, mmproj.as_deref()).await
     } else if st.engine_kind(entry) == "native-vulkan" {
         st.ensure_native(entry).await.map(|_| ())
     } else {

@@ -1617,6 +1617,41 @@ async fn speech_refuses_a_model_that_does_not_speak() {
 }
 
 #[tokio::test]
+async fn speech_models_with_a_chat_decoder_are_not_loaded_for_chat() {
+    let dir = std::env::temp_dir().join(format!("ocak-asr-chat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf_arch(&dir.join("Qwen3-ASR-1.7B.gguf"), "qwen3vl");
+    tiny_gguf_arch(&dir.join("Qwen3.5-4B.gguf"), "qwen35");
+    let state = AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    });
+    let app = build_router(state.clone());
+    // A part of a name means the chat model, not the speech model whose decoder shares its family.
+    assert_eq!(state.find_model("Qwen3").map(|e| e.id).as_deref(), Some("Qwen3.5-4B"));
+    // Chat refuses Qwen3-ASR before trying to load its decoder as a chat model.
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "Qwen3-ASR-1.7B",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 1
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(body.contains("turns speech into text and cannot chat"), "{body}");
+    // Loading it through the router goes to the speech engine (which needs its projector), not the chat engine.
+    let (status, body) = call(&app, "POST", "/models/load", Some(json!({ "model": "Qwen3-ASR-1.7B" }))).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(body.contains("ASR load failed") && body.contains("mmproj"), "{body}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn completions_reject_too_many_or_too_long_stop_sequences() {
     let dir = std::env::temp_dir().join(format!("ocak-completions-stop-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

@@ -140,23 +140,7 @@ dense models (and for `MiniCPM5-15B-A2.5B` when Vulkan spills experts).
 ## Compared with llama.cpp
 
 The current, reproducible comparison (both commit ids, method, more models, speculative decoding,
-longer prompts) is in [COMPARISON.md](COMPARISON.md). Below is an earlier run against llama.cpp
-`d1e573195` (September), same machine and session, Vulkan backend with flash attention
-(`llama-bench -ngl 99 -fa on`; prefill `-p 512`, decode `-n 64 -d 512`):
-
-| Model | Prefill: Ocak / llama.cpp | Decode: Ocak / llama.cpp |
-| :--- | ---: | ---: |
-| MiniCPM5-2B Q4_K_M | 2780 / 3379 (−18%) | 160 / 168 (−5%) |
-| LFM2.5-2.6B Q4_K_M | 2615 / 2932 (−11%) | 163 / 161 (+1%) |
-| Qwen3.5-4B Q4_K_M | 1880 / 1660 (+13%) | 100 / 89 (+12%) |
-| Qwopus3.5-9B Q4_K_M | 1033 / 944 (+9%) | 60 / 57 (+5%) |
-| Qwen3.8-27B UD-IQ2_S | 306 / 243 (+26%) | 36.3 / 28.6 (+27%) |
-
-Ocak is ahead on the Qwen3.5-family hybrid models (their recurrent layers and MTP are native),
-level on small-model decode, and behind on small dense models' prefill, where llama.cpp's Q4_K
-matmul is faster ([PERFORMANCE.md](PERFORMANCE.md) has the per-kernel comparison). On an idle GPU
-Ocak's MiniCPM5 prefill measured 3194 tok/s (−5%). llama.cpp cannot load the Xing GGUFs used
-here (they lack the MTP tensors its loader expects) and does not support Inkling.
+longer prompts) is in [COMPARISON.md](COMPARISON.md).
 
 ## Reproducing
 
@@ -168,5 +152,5 @@ ci/gpu_check.sh --bench                                      # compare with ci/b
 
 The first model of a run starts on a cold GPU clock and can read lower; benchmark one model at a
 time (`--filter`) or repeat. Close other GPU users. For long contexts use
-`ocak run --raw --max-ctx 8192 --prompt-file long.txt`, since `ocak bench` uses a 2048-token
-context.
+`ocak run --raw --max-ctx 8192 --prompt-file long.txt`, as `ocak bench` uses a synthetic
+prompt.

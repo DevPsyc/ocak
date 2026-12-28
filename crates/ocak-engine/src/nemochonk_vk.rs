@@ -722,7 +722,7 @@ impl NemoChonkVkExec {
         let bias_mode = if self.cfg.router_bias_on_logits { 2u32 } else { 1u32 };
 
         let t_start = std::time::Instant::now();
-        let mut rec = self.ctx.begin();
+        let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
         rec.set_defer_barriers(true);
 
         // 1. Embed tokens into `cur` and replicate across the 3 streams.
@@ -1196,7 +1196,7 @@ impl NemoChonkVkExec {
                                     self.ctx
                                         .upload_async(stream, 0, &raw[(e0 as u64 * slice) as usize..(e1 as u64 * slice) as usize])
                                         .map_err(|e| EngineError::Backend(e.to_string()))?;
-                                    rec = self.ctx.begin();
+                                    rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
                                     rec.set_defer_barriers(true);
                                     let n = e1 - e0;
                                     let list = if n == n_exp {
@@ -1281,7 +1281,7 @@ impl NemoChonkVkExec {
                                     .upload(&self.b.lat_out, 0, lat_bytes)
                                     .map_err(|e| EngineError::Backend(e.to_string()))?;
                             }
-                            rec = self.ctx.begin();
+                            rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
                             rec.set_defer_barriers(true);
                             if lat_bytes.len() <= 65536 {
                                 rec.update(&self.b.lat_out, 0, lat_bytes);

@@ -40,11 +40,12 @@ All options and environment variables are listed in [CONFIGURATION.md](CONFIGURA
 | `POST` | `/v1/ocak/documents/estimate` | `{"model", "filename", "file_data"}`: the tokens an attached document adds, counted with the model's tokenizer (`tokens` is the text; a scanned PDF's page images are `images`, and `image_tokens` bounds what they cost from above), and the context it has to fit in (loaded model: the served context; otherwise an upper bound) |
 | `GET` | `/metrics` | Prometheus metrics |
 | `GET` | `/health` | Liveness check |
-| `GET` | `/ui` | Web dashboard |
+| `GET` | `/ui`, `/` | Web dashboard |
+| `POST` | `/v1/ocak/settings` | Change settings while the server runs: `sleep_idle_seconds` (at most a day) and `gpu` (as `--gpu`; a loaded model is unloaded). Answers with the current values and the list of GPUs |
 | `GET` | `/v1/ocak/hf/search?q=&sort=` | Hugging Face GGUF repositories (`sort`: `downloads`, `likes`, `trendingScore`, `lastModified`) |
-| `GET` | `/v1/ocak/hf/files?repo=owner/name` | A repository's GGUF files: size, quantization, kind (`model`, `mmproj`, `split`), already downloaded |
+| `GET` | `/v1/ocak/hf/files?repo=owner/name` | A repository's GGUF files: size, quantization, kind (`model`, `mmproj`, `dflash`, `split`), already downloaded |
 | `GET` | `/v1/ocak/starter` | Two or three tested models chosen for this PC (`best`, `middle`, `light`) with repository, files, size and fit report; what the web page and `ocak chat` offer when there is no model. Counts the memory the PC normally has free, not what a game holds right now (`vram_busy_bytes`). Needs no network |
-| `GET` | `/v1/ocak/hf/fit?repo=owner/name` | How each model file would load here (VRAM/RAM split, KV cache, context; `&ctx=N`, default `--max-ctx`, else `ctx-size` from `[*]` in the preset file). Reads one file's header, not the weights; the other quantizations are estimated from it (`exact: false`) |
+| `GET` | `/v1/ocak/hf/fit?repo=owner/name` | How each model file would load here (VRAM/RAM split, KV cache, context; `&ctx=N`, default `--max-ctx`, else `ctx-size` from `[*]` in the preset file). Reads one file's header, not the weights; the other quantizations are estimated from it (`exact: false`). `drafter` is the repository's DFlash drafter when it can be used here |
 | `POST` | `/v1/ocak/hf/download` | `{"repo", "files": [paths]}`: queue a download into the models folder |
 | `GET` | `/v1/ocak/hf/downloads` | Download jobs with progress; `POST .../downloads/{id}/cancel`, `POST .../downloads/{id}/resume` (a failed, cancelled or interrupted job again, from its partial files), `POST .../downloads/clear`. The list is kept in `.ocak-downloads.json` in the models folder: after a restart, jobs that were going show as `interrupted` and wait for Resume |
 | `PUT` | `/v1/ocak/attachments` | Store the request body; returns `{"id", "size"}` with the SHA-256 of the body as id. `GET` / `DELETE /v1/ocak/attachments/{id}` read and remove it. Used by the web UI to keep chat attachments |
@@ -219,13 +220,13 @@ request, thinking off means a short reasoning on gpt-oss, Muse Glimmer and Neutr
 
 **Cancellation.** Closing the connection cancels the generation (also when tools are in use).
 
-**Concurrency.** Up to 8 requests for the same dense model (`llama` / `qwen2` / `qwen3` / `gemma3` architectures) are
+**Concurrency.** Up to 8 requests for the same dense or mixture-of-experts model are
 batched into one forward pass per step (continuous batching). The same holds for the hybrid
-models (LFM, Qwen3.5 / 3.8, Qwen4), each sequence needing extra VRAM for its
+models (LFM, Qwen3.5 / 3.8, Qwen4, and on Vulkan Nemotron-H, NemoChonk, Dory, ZAYA1, GigaChat 4 and Raon-1), each sequence needing extra VRAM for its
 recurrent state (~150 MiB on a 27B model; on Qwen4 its own KV and indexer caches too, about 100 MiB at 2k tokens); a lone request keeps speculative decoding and prefix
 reuse, and requests that queue up behind a running one are then decoded together (image requests on these models
-always run alone, after the running batch). Xing and Inkling
-run one request at a time; further requests queue.
+always run alone, after the running batch). Xing, GLM-4.7-Flash and the other
+`deepseek2` models, Inkling and Neutrino-2 run one request at a time; further requests queue.
 
 **Errors.** OpenAI routes return `{"error": {"message", "type", "code"}}`, the Anthropic route
 returns `{"type": "error", "error": {"type", "message"}}`. Request bodies may be up to 64 MB.

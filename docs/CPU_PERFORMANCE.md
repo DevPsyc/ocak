@@ -268,11 +268,12 @@ The speeds in the table above were measured on the laptop with the pool on.
 
 - **Unit test suite at `ab410f0`:**
   - `cargo test -p ocak-cpu`: **20 passed, 0 failed** across all 4 runtime modes (default,
-    `OCAK_CPU_Q8=0`, `OCAK_CPU_SPIN=0`, and `OCAK_CPU_KV_F32=1`), including:
+    `OCAK_CPU_Q8=0`, `OCAK_CPU_SPIN=0`, and `OCAK_CPU_KV_F32=1`; spinning was the default then, now it is `OCAK_CPU_SPIN=1`), including:
     - `gemm_matches_gemv`, `gemm_four_token_kernels_are_bit_identical_to_gemv`, &
       `gemm_serial_is_bit_identical_to_gemm`: all 14 `rows_tile_dot8_*` formats (`Q4_K`, `Q5_K`,
       `Q6_K`, `Q2_K`, `Q3_K`, `IQ4_XS`, `IQ4_NL`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `Q8_0`,
-      `Q4_0`, `Q5_0`) are bit-identical across `gemv`, `gemm`, and `gemm_serial`.
+      `Q4_0`, `Q5_0`) agree across `gemv`, `gemm`, and `gemm_serial`: bit for bit, except `IQ2_XS`,
+      `IQ2_S`, `IQ3_XXS` and `IQ3_S`, which are compared within 1e-3.
     - `spin_pool_parallel_for_stress_nested_and_park_wake` & `products_inside_rayon_tasks`.
     - `q8_quantize_avx2_matches_scalar` & `q8k_quantize_avx2_matches_scalar`.
     - `attention_gqa_multipage_matches_scalar_reference` & `attention_f16_kv_matches_f32_reference`.

@@ -26,9 +26,9 @@ https://github.com/user-attachments/assets/a656eda9-a26e-41b3-9249-a7a4ffdd46f0
   and **880–960 tok/s prefill** on an RX 7600 XT 16 GB (Windows 11).
 - **Own GPU kernels.** 130+ GLSL compute shaders (int8 dot-product matmuls, flash attention,
   split-K decode attention, fused norms, MoE dispatch) driven through raw Vulkan (`ash`). One
-  GPU submit per generated token.
+  or two GPU submits per generated token.
 - **Wide model support.** 50 architectures: dense, mixture-of-experts, hybrid (Gated DeltaNet, Mamba2, short convolutions) and
-  looped models, with image, audio and speech input, and speech output ([list](#supported-models)). 24 weight formats on the GPU, from `F32`
+  looped models, with image, audio and speech input, and speech output ([list](#supported-models)). 25 weight formats on the GPU, from `F32`
   down to `Q2_0`, 1.58-bit `PTQ1_0` and `MXFP4`.
 - **Speculative decoding.** Native NextN MTP draft heads (Qwen, GigaChat 4), DFlash / DFlash-2 block-diffusion drafters (Muse Glimmer, LFM3 1.7B), and lossless prompt-lookup (including adaptive `3–7`-token drafting on pure-attention models and lossless Mamba-2 state rollback on Nemotron-H / Cascade-3 / Bolt), all verified to be lossless (greedy output is identical with speculation on and off, and sampled DFlash-2 uses exact rejection sampling).
 - **Long contexts on a 12 GB card.** Paged 8-bit, Hadamard-rotated 4-bit (`OCAK_KV_QUANT=hq4` / `hk8v4`, `-44%` / `-22%` KV VRAM with `2.5–3.0×` lower KL than plain `q4`), and ultra-compact Hadamard 4-bit K / 2-bit V (`OCAK_KV_QUANT=hk4v2`, `-56%` KV VRAM / `2.25×` smaller than `q8`, `4×` smaller than FP16) KV cache on both Vulkan and HIP, radix-tree prefix reuse, mid-generation context shifting (`OCAK_CONTEXT_SHIFT`), optional KV
@@ -111,7 +111,7 @@ Smaller Qwen4 quantizations are faster on a 12 GB card (Unsloth's UD-IQ4_XS deco
 
 ### Prebuilt binaries
 
-One-line install of the latest release (checks `SHA256SUMS.txt`; set `OCAK_VERSION=v0.16.0` to
+One-line install of the latest release (checks `SHA256SUMS.txt`; set `OCAK_VERSION=v0.20.0` to
 pin a version or `OCAK_INSTALL_DIR` to choose the folder):
 
 ```bash
@@ -223,8 +223,8 @@ run `cargo build --release`.
 - The Vulkan backend needs a Vulkan 1.3 GPU with `shaderInt8` and 8-bit storage
   support (check with `vulkaninfo`). Older cards without fp16 arithmetic (`shaderFloat16`),
   such as NVIDIA Maxwell (GTX 750 Ti), work too, but not with Qwen4.
-- The HIP backend (ROCm) is Linux-only; on Windows Ocak uses Vulkan, which is slower for large
-  Mixture-of-Experts models such as Xing and Inkling.
+- The HIP backend (ROCm) is Linux-only; on Windows Ocak uses Vulkan, which is also
+  the faster one for most models.
 - GPU telemetry read from amdgpu sysfs is Linux-only, so power and temperature readings are not
   available on Windows.
 - Config and caches live under `%USERPROFILE%` (used in place of `$HOME`).
@@ -236,6 +236,7 @@ run `cargo build --release`.
 | :--- | :--- |
 | [docs/SERVER.md](docs/SERVER.md) | API endpoints, client compatibility, tool calling, JSON mode, security, monitoring, running as a service |
 | [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | `ocakd` / `ocak` options, model presets, environment variables |
+| [docs/MODELS.md](docs/MODELS.md) | Every supported architecture, its features, backends and limits |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Crates, backends, KV cache, speculative decoding, batching, power management |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Full Vulkan and HIP numbers, how to measure |
 | [docs/COMPARISON.md](docs/COMPARISON.md) | End-to-end comparison with llama.cpp (both commit ids, method, results) |

@@ -25,8 +25,7 @@ wrongly. They can still be served through the llama-server bridge.
   Now matches llama.cpp.
 
 ## Likely next architectures, by reuse
-- Dense, near the existing path: `smollm3` (NoPE layers). (`granite`, `phi3`,
-  `gemma2` and `olmo2` are done as of 0.1.1; `gpt-oss` and `deepseek2` are now implemented as well.)
+- Dense, near the existing path: `smollm3` (NoPE layers, which `muse-glimmer` already has).
 - MoE on the `qwen3moe` router path: `olmoe`, Mixtral/Qwen2-MoE variants.
 
 ## phi3 notes
@@ -37,12 +36,12 @@ wrongly. They can still be served through the llama-server bridge.
   (`rope.scaling.attn_factor`, 1.19 for Phi-3.5) scales cos/sin and rides in-band as one extra element at
   the end of the RoPE factor table (all `rope_ext` kernels read it; 1.0 for other models, bit-identical
   outputs verified on LFM3 and Gemma 3 across Vulkan, HIP and CPU).
-- `<|end|>` is now an end-of-generation token, as in llama.cpp.
+- `<|end|>` is an end-of-generation token, as in llama.cpp, except on gpt-oss, where it only closes a channel.
 
 ## olmo2 and gemma2 notes
 - Both run on Vulkan, HIP and CPU. On Vulkan, Gemma 2's attention soft-cap is a
-  push constant of the plain and split attention shaders (`Recorder::set_attn_softcap`); the flash-style prefill kernel
-  has no soft-cap variant, so Gemma 2 prefill uses the plain per-token attention kernel (slower, correct). On HIP, `attn_softcap` is passed to all attention kernels (`attention_split_f16_*`, `attention_prefill_f16`, `attention_f16`, and `attention_slots_f16`).
+  push constant of the plain and split attention shaders (`Recorder::set_attn_softcap`) and of the
+  prefill one (`attention_prefill.comp`). On HIP, `attn_softcap` is passed to all attention kernels (`attention_split_f16_*`, `attention_prefill_f16`, `attention_f16`, and `attention_slots_f16`).
 - OLMo 2: no pre-attention / pre-FFN norm (`ModelConfig::pre_norms`), QK-norm over the whole projection
   (weight length `n_head * head_dim`), post-attention and post-FFN norms. Tokenizer pre-type `dbrx` uses the
   llama3 split regex.

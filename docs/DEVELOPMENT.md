@@ -4,7 +4,7 @@
 
 - **Rust**, stable (the CI pins 1.97.1 for clippy).
 - **Vulkan 1.3** loader and driver with `shaderInt8`, `storageBuffer8BitAccess`
-  and integer dot products. `shaderFloat16` is optional: without it prompts are slower and Qwen4 is not supported. Developed on Mesa RADV (RDNA 2); other drivers are untested.
+  and integer dot products. `shaderFloat16` is optional: without it prompts are slower and Qwen4 is not supported. Developed on Mesa RADV (RDNA 2); users run it on NVIDIA, Intel and AMD's Windows driver.
 - **Shader compiler**: `glslc` (shaderc) or `glslangValidator`; `build.rs` compiles all kernels to
   SPIR-V in parallel.
 - *Optional* — HIP backend: the ROCm runtime and HIPRTC (`libamdhip64.so`, `libhiprtc.so` in the
@@ -50,7 +50,7 @@ ci/gpu_check.sh --bench    # also benchmark every model against ci/bench-baselin
 ```
 
 After changing the KV layout, attention or `kv_write` shaders, also run the Vulkan kernel tests on the 4-bit caches
-(`OCAK_KV_QUANT=q4` and `k8v4`, a process-wide switch, so a separate run each); the default run covers the 8-bit one:
+(`OCAK_KV_QUANT=q4` and `k8v4`, and after changes to the rotated ones `hq4`, `hk8v4` and `hk4v2`; a process-wide switch, so a separate run each); the default run covers the 8-bit one:
 
 ```bash
 cargo test --release -p ocak-vk                                             # Q8
@@ -114,8 +114,8 @@ many crates). It skips the tests that load real models from `~/models`; `--full`
 an RX 6700 XT). Use `--full` for changes to the engine, executors or kernels.
 
 GitHub Actions (`.github/workflows/ci.yml`) runs on every push on a GitHub-hosted machine:
-clippy with warnings as errors, a check without the GPU features, and the tests that
-need neither a GPU nor models (`cargo test --workspace --exclude ocak-vk`).
+formatting, clippy with warnings as errors, a check without the GPU features, the third-party licence list, the tests that
+need neither a GPU nor models (`cargo test --workspace --exclude ocak-vk`), the shaders' shared-memory limits, and a Windows build with its tests.
 
 The clippy command used there:
 
@@ -188,7 +188,7 @@ Decided against, or not possible here, with the reason:
 - **Xing / Inkling concurrent requests**: separate MoE executors that keep no exportable recurrent state;
   batching them is a per-executor rewrite, and with experts partly in host memory a batch gains little.
 - **HIP Q8 KV for head sizes that are not a multiple of 32**: the HIP Q8 KV layout is opt-in
-  (`OCAK_HIP_Q8_KV`) and falls back to FP16 for such heads (checked at load). Supporting them means a
+  (`OCAK_HIP_Q8_KV=1`, or `OCAK_KV_QUANT` with one of `q8`, `k8v4`, `hk8v4`, `q4`, `hq4`, `hk4v2`) and falls back to FP16 for such heads (checked at load). Supporting them means a
   padded per-head layout in every writer and reader kernel, for models that are rare.
 - **Vulkan `Recorder` buffer lifetimes**: a recording is consumed by `finish_and_wait` in the scope that
   owns its buffers. Making the compiler prove it (`&'a Buffer` on every op) was tried: it only fails on
@@ -262,8 +262,7 @@ Decided against, or not possible here, with the reason:
   and 0.005 on Nemotron 3.5 Decision 8B Q4_K_M (17 questions) on Vulkan. lev and nimble only on ggml-org's tiny random models; openjev and lfm2-d1
   untested. Control tokens spelled in a request get a zero-width space, for every type (llama.cpp: d1 only).
 - **Qwen3-Reranker**: `NativeEngine::score_document`, the classifier on the last hidden state of the file's own rerank prompt.
-- **Qwen3-MoE (`qwen3moe`)**: runs on Vulkan (decode, prefill, slots, prompt-lookup drafts) and the CPU executor;
-  `--backend hip` loads it on Vulkan because the HIP graph executor has no routed-experts path. On a 12 GB card the
+- **Qwen3-MoE (`qwen3moe`)**: runs on Vulkan (decode, prefill, slots, prompt-lookup drafts), HIP and the CPU executor. On a 12 GB card the
   experts of the last N layers (N from free VRAM, `OCAK_N_CPU_MOE` overrides) stay in host-visible memory and are
   read over PCIe by the small-batch matvecs; prefill (batches of 32+) DMA-copies a layer's experts into a VRAM
   staging buffer and runs the expert-grouped tiled matmuls. Qwen3-30B-A3B Q4_K_M with 24 of 48 layers host-resident:
@@ -368,7 +367,7 @@ Decided against, or not possible here, with the reason:
   512-wide layers; E4B ~57 tok/s short / 44 tok/s at 8k tokens vs 78 / 71 on Vulkan, same text as llama.cpp).
   Every step, including single-token decode, goes through the batched layer loop (batch of
   one): prompt-lookup drafts work (3x on repetitive text) and concurrent requests decode as one batch, one row per slot with its own position and page table (split-K attention is on: 8k-token decode 24 -> 71 tok/s on E4B). The 512-wide
-  global heads use `attention_wide.comp` (the plain attention kernel with 8 register slots per lane, one workgroup
+  global heads use `attention.comp` built with `NJ=8` (the plain attention kernel with 8 register slots per lane, one workgroup
   per head and token). The attention scale 1.0 is folded into the query-norm weights at load. Verified against
   llama.cpp (logit cosine > 0.9987, greedy text, tokenizer incl. the new `gemma4` BPE, sliding window past 512
   tokens). Image and audio input work (see the Gemma vision and audio entries below).
@@ -394,8 +393,8 @@ Decided against, or not possible here, with the reason:
   query-norm weights at load; ~3.5 tok/s here with half the weights in host memory); the 4B+ models take images (see below). On HIP prompt-lookup drafts are off for
   models with post-norms (Gemma, LFM3): the decode path fuses post-norm + residual + norm + Q8 quantize and the
   batched verify pass does not reproduce it bit for bit, so drafts would not be lossless. Vulkan has no such gap.
-- **Intel and NVIDIA GPUs**: never run (no hardware here). The Vulkan path pins subgroup sizes, which is
-  the part most likely to need work there; HIP is AMD-only.
+- **Intel and NVIDIA GPUs**: no hardware here, so changes to their kernels are tested by running them on AMD
+  (`OCAK_ATTN_QREG=light`, `OCAK_NO_FDOT2=1`, `OCAK_VK_SHARED_MAX`) or on lavapipe (16-lane subgroups), and on real cards by users. HIP is AMD-only.
 - **Phi-3, OLMo 2, Gemma 2 (added 2026-12-02, see docs/COMPATIBILITY.md)**: Phi-3, OLMo 2,
   and Gemma 2 all run on Vulkan, HIP and CPU. Attention logit soft-capping runs in all attention kernels on both Vulkan (including flash prefill `attention_prefill.comp`) and HIP (split-K, flash prefill, plain, and slots). Gemma 2 27B is rejected (its query scale cannot be folded into QK-norm weights
   because Gemma 2 has no QK-norm).
@@ -406,5 +405,5 @@ Decided against, or not possible here, with the reason:
   and per-allocation padding is a fraction of a percent of VRAM. A sub-allocator also has to give blocks back when a
   model unloads (blocks referenced weakly, tails wasted), which costs about what it saves. Revisit if a model with
   more than ~3000 tensors shows up.
-- **Vulkan `VkContext::begin`**: engine call sites now use `try_begin` and return an error on a lost device; the
-  panicking `begin` remains for tests and one `()`-returning helper (`XingExec::mv_hybrid`).
+- **Vulkan `VkContext::begin`**: the engine uses `try_begin` and returns an error on a lost device; the
+  panicking `begin` remains for tests.

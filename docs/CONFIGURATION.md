@@ -15,6 +15,7 @@
 | `--native-vision BOOL` | true | Serve vision models (Qwen3-VL, the Qwen3.5 family, Qwen4, Gemma 3, Gemma 4, Muse Glimmer, Inkling-2-Mini, Neutrino-2: decoder + `mmproj` in the same directory) with the native engine, with image input (and audio input on Gemma 4 E2B / E4B / 12B); `false` keeps them on the llama-server bridge. See SERVER.md. Also `OCAK_NATIVE_VISION`. |
 | `--vision-max-tokens N` | 512 | Most decoder tokens one image may take (Gemma 4: at least 70; Gemma 3 and Gemma 4 12B+ at most 256). Also `OCAK_VISION_MAX_TOKENS`. |
 | `--kv-pages N` | twice the context (`1× + 16` on `<= 16 GiB` APUs) | Number of 16-token KV pages (shared by the prefix cache and concurrent requests). On AMD APUs with `<= 16 GiB` of RAM, `ocakd` defaults to one context window plus 16 pages instead of two. Also `OCAK_KV_PAGES`. |
+| `--gpu GPU` | the first discrete GPU | Which GPU to use: its number in `ocak hw`, or a part of its name (`RTX 5060`). Also `OCAK_GPU`. |
 | `--backend vk\|hip\|cpu` | `vk` | GPU backend: Vulkan, HIP (needs the ROCm runtime at run time), or the CPU fallback. |
 | `--api-key KEY` | — | Require this key on every route except the web page (`/`, `/ui`) and `/health`. Also `OCAK_API_KEY`. |
 
@@ -27,13 +28,20 @@ Logging uses `RUST_LOG` (e.g. `RUST_LOG=info`).
 | `ocak hw` | GPU / CPU / Vulkan / HIP telemetry and capabilities |
 | `ocak hw --measure` | Adds copy rates on the selected Vulkan device: host to VRAM and back, VRAM to VRAM, the copy queue at full width and at the narrow width prefill overlap uses. Host-memory reads bound every model that does not fit in VRAM (host layers, expert-cache fills, host-resident experts), so a low host figure explains slow offloaded decode: a PCIe 4.0 x16 card reads ~28 GB/s, 3.0 x16 or 4.0 x8 ~14, a chipset or x4 slot less. Run it with the GPU otherwise idle. RX 6700 XT: 28.3 / 28.2 / 152 / 28.3 / 14.3 GB/s. |
 | `ocak inspect` | List models in the models directory with architecture, size and quant types |
-| `ocak run --model M --prompt P` | Answer one prompt without a server (`--prompt-file FILE`, `-` for stdin, `--no-think`, `--raw`, `--max-tokens`, `--temp`, `--max-ctx`, `--backend`) |
+| `ocak chat` | Chat in the terminal; uses a running `ocakd` or starts one of its own, and offers tested models when there is none (`--model`, `--system`, `--max-ctx`, `--max-tokens`, `--temp`) |
+| `ocak pull SPEC` | Download a GGUF from Hugging Face: `owner/repo`, `owner/repo:Q4_K_M`, `owner/repo/file.gguf` or a URL (`--drafter` also gets the DFlash drafter, `--token` for gated repositories) |
+| `ocak assess MODEL` | Will a model fit? Weights, KV cache and context from the file's header, also for one on Hugging Face (`--ctx`, `--vram`, `--backend`, `--json`) |
+| `ocak shrink MODEL` | Make a 3-bit copy of a dense model that is a little too large for the GPU (`--out`, `--force`) |
+| `ocak connect TOOL` | Point Claude Code, OpenCode or Pi (`claude`, `opencode`, `pi`) at `ocakd`; `openai` prints the address and variables for any other client (`--dry-run`, `--remove`, `--global`) |
+| `ocak run --model M --prompt P` | Answer one prompt without a server (`--prompt-file FILE`, `-` for stdin, `--no-think`, `--raw`, `--max-tokens`, `--max-ctx`, `--backend`, and for sampling `--temp`, `--top-k`, `--top-p`, `--min-p`, `--repeat-penalty`, `--seed`) |
 | `ocak bench` | Prefill / decode throughput of every local model as a Markdown table (`--filter`, `--prompt-tokens`, `--decode-tokens`, `--backend`) |
 | `ocak count-test` | Long-context correctness check: continue "Counting: 1, 2, …, N," on every native model |
 | `ocak parity-test` | Compare logits against the CPU path and llama.cpp (needs the parity oracle, see [DEVELOPMENT.md](DEVELOPMENT.md)) |
+| `ocak kv-probe`, `ocak depth-probe` | Write logits or top predictions at several depths of a long text, to compare KV cache layouts, builds or engines (`scripts/depth_compare.py`) |
+| `ocak tokenize` | Token ids of a text |
 | `ocak mtp-test` | Check that a model's MTP draft head agrees with the main model |
 | `ocak asr FILE` | Write down the speech in an audio file with Whisper, Parakeet, Cohere Transcribe or Qwen3-ASR: `--model` (default: Qwen3-ASR in the models directory), `--language tr` (Whisper, Cohere Transcribe), `--timestamps` (all but Qwen3-ASR), `--backend cpu` |
-| `ocak tts TEXT` | Speak a text with Kokoro into a WAV file: `--file` instead of TEXT, `--voice bm_george`, `--voices` (list them), `--speed 1.2`, `-o speech.wav`, `--model` (default: the first Kokoro in the models directory), `--phonemes` (the text already is phonemes) |
+| `ocak tts TEXT` | Speak a text with Kokoro into a WAV or MP3 file: `--file` instead of TEXT, `--voice bm_george`, `--voices` (list them), `--speed 1.2`, `-o speech.wav`, `--model` (default: the first Kokoro in the models directory), `--phonemes` (the text already is phonemes) |
 | `ocak top` | Live terminal dashboard of a running `ocakd` (`--addr`, `--api-key`) |
 
 `ocak run` puts the prompt in the model's chat format, as `ocakd` does. The answer goes to stdout; the model's reasoning
@@ -124,6 +132,7 @@ passed to `llama-server`.
 | :--- | :--- |
 | `OCAK_MODELS_DIR` | Models directory (default `~/models`). |
 | `OCAK_API_KEY` | API key (same as `--api-key`). |
+| `OCAK_GPU` | Which GPU to use (same as `--gpu`, for `ocak` and `ocakd`). |
 | `OCAK_ALLOW_REMOTE_HOST=1` | Accept non-loopback `Host` headers while bound to loopback (e.g. behind a reverse proxy). |
 | `OCAK_KV_PAGES` | KV page count (same as `--kv-pages`). |
 | `OCAK_KV_GROW=0\|1` | Per-layer growable KV pool in `VkExec` (default on for UMA / integrated GPUs, off on discrete GPUs). Starts non-SWA KV pools at 256 pages (4096 tokens) and doubles layer-by-layer on demand so short chats do not reserve gigabytes upfront. `1` forces on, `0` disables. |
@@ -147,7 +156,7 @@ passed to `llama-server`.
 | `OCAK_CPU_SPIN=1` | CPU backend: worker threads spin between the short parallel steps instead of sleeping. 4-10% faster decode on an idle laptop, nothing on a desktop, and up to half the speed when other programs are busy. Off by default. |
 | `OCAK_DFLASH_MODEL` | Explicit path to a DFlash / DFlash-2 `.gguf` drafter file (overrides sibling auto-discovery). |
 | `OCAK_DFLASH_GTT` | Set to `1` to keep all DFlash weights in host memory. By default each weight goes to VRAM as long as 512 MiB stay free, and the rest to host memory. |
-| `HF_TOKEN` | unset | Hugging Face token for the Download page (gated or private repositories); `HUGGING_FACE_HUB_TOKEN` or `~/.cache/huggingface/token` work too. |
+| `HF_TOKEN` | Hugging Face token for the Download page (gated or private repositories); `HUGGING_FACE_HUB_TOKEN` or `~/.cache/huggingface/token` work too. |
 | `OCAK_HYBRID_SOLO` | Hybrid models (Qwen3.5, Qwen4, LFM) and dense ones with prompt lookup, a draft model or DFlash run a lone request on a single-request path, where drafts (MTP, prompt lookup, a draft model, DFlash) work. When another request arrives, the running answer moves to a batched slot between two tokens, so nobody waits; nothing is evaluated again. Once it is alone again it goes back to the single-request path if its drafts exist only there (not DFlash; Qwen4 slots draft themselves, `OCAK_SLOTS_MTP`). Three chats at once on an RX 6700 XT, against waiting for the first one: 1.1-1.6x the throughput, and the last one starts after 0.1-0.9 s instead of 0.9-3.5 (Qwen4: 2.2 instead of 3.7). `1` or `always`: never switch, others wait (best speed for the first request). `0`: always use slots. Nemotron and NemoChonk have slots on Vulkan since Dec 2026. Xing and Inkling have none: their requests run one after the other. |
 | `OCAK_EXPERT_TRACE` | Diagnostic for Xing and Inkling on Vulkan: file that receives, for every decoded token, the routed expert ids of each layer slot (one byte per id, `n_used` per slot; the server prints the layout on the first token). For measuring routing skew and cache hit rates; slows decoding a little. Prefill is not traced. |
 | `OCAK_EXPERT_STATS` | Qwen3-MoE and Gemma 4 MoE on Vulkan with the expert cache: print the cache's hit/miss totals, with the per-layer miss rate, every N decoded tokens (e.g. `300`). Qwen3-30B-A3B at the default setting measured a 17.6-18.9% miss rate over 6 different prompts, from 5% to 33% per layer. |
@@ -201,41 +210,60 @@ Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
 | `OCAK_HIP_FAST_MATH=1` | Compile the matmul kernels with `-ffast-math` (a few % faster; disables MTP, which would no longer be lossless). |
 | `OCAK_HIP_CACHE_DISABLE=1` | Bypass the compiled-kernel cache in `$XDG_CACHE_HOME/ocak/hip`. |
 | `OCAK_HIP_SMALL_BATCH=N` | Prefill chunks of 9..N tokens run their matmuls as groups of 8-row matvecs instead of a 128-token tile (default 31; `0` disables). 11-token prompts prefill 2.2x faster, 15-token ones on a 27B IQ model 3.1x. |
-| `OCAK_EMBD_VRAM=1` | HIP and Vulkan: keep a large untied `token_embd.weight` and Gemma 4's `per_layer_token_embd.weight` in VRAM. By default they live in host-visible memory (they are only gathered, one row per token): frees 400-550 MiB on 9B-27B Qwen models and ~1.8 GiB on Gemma 4 E2B / E4B, at the same speed. The VRAM that frees goes to resident layers when a dense model spills (Qwen3.8-27B Q2_K: 52 -> 55 of 64 layers in VRAM, decode +17%). |
 | `OCAK_HIP_INK_PB=N` | Inkling on HIP: prefill chunk in tokens (default 512; 256 is the fallback when the scratch does not fit). Each chunk re-stages every host-resident expert layer over PCIe, so 512 prefills about 40% faster than 256 on a 3k-token prompt; 1024 was slower again on a 12 GB card. `OCAK_HIP_INK_ATTN_OLD=1` goes back to the previous attention kernels. |
+| `OCAK_HIP_TRACE_LAYERS=1` | Debug: no decode graph capture, per-layer hidden-state checksums. |
+| `OCAK_QWEN4_HIP_EXPERT_VRAM_LAYERS=N` | Qwen4 on HIP: layers whose experts are kept in VRAM (default: from the free VRAM). |
+| `OCAK_QWEN4_HIP_CACHE_SLOTS=N` | Qwen4 on HIP: experts that each of the other layers caches in VRAM (default 32). |
+| `OCAK_HIP_DIR=PATH` | Folder with the HIP runtime libraries, searched before `HIP_PATH`, `ROCM_PATH` and `ROCM_HOME`. |
+| `OCAK_HIP_PROFILE=1` | Print the time per kernel at exit; every launch is waited for, so the run is slower. |
+
+### Qwen4
+
+| Variable | Meaning |
+| :--- | :--- |
 | `OCAK_QWEN4_VRAM_EXPERTS_MB` | Qwen4 on Vulkan: routed-expert bytes kept in VRAM (auto-sized from the free VRAM: amdgpu's sysfs on an AMD GPU, else the driver's `VK_EXT_memory_budget`, both less a 512 MiB margin, else the `DEVICE_LOCAL` heap less 768 MiB + 256 MiB; fallback 6500); the rest go to host-visible memory (`OCAK_QWEN4_GTT_EXPERTS_MB`: amdgpu's free GTT, else 14500 MiB capped by the available RAM), and layers that fit in neither run their experts on the CPU. |
 | `OCAK_QWEN4_PB` | Qwen4 on Vulkan: prefill batch size in tokens (auto-sized: `2048` on 14+ GiB GPUs, `1024` on ≤12 GiB GPUs; override clamped to `256..=3072`). Every chunk streams the host-resident experts over PCIe once, so a bigger chunk helps long prompts, at the cost of expert-cache VRAM for the scratch. UD-IQ4_XS on a 12 GB RX 6700 XT, `3072` against the default `1024`: 2K-token prompt 846 -> 1126 tok/s, 16K 1058 -> 1196 tok/s, chat decode 85 -> 81 tok/s (84 -> 69 cached experts per layer). Worth it for long-prompt work (agents, documents), not for short chats. |
 | `OCAK_QWEN4_PB_LEND` | Qwen4 on Vulkan: a long prompt borrows VRAM from the expert caches for bigger prefill chunks (default `3072` tokens, `0` off). It is used when it saves at least two chunks over `OCAK_QWEN4_PB`: the caches shrink (no weights move), the prompt runs in the bigger chunks, and the caches get their VRAM back at the first decoded token (~0.2 s each way on a 12 GB card). RX 6700 XT, UD-IQ4_XS, default 1024-token chunks: 12K-token prompt 700 -> 789 tok/s, 20K 725 -> 841 tok/s; prompts under ~3K tokens are unchanged. Unlike `OCAK_QWEN4_PB=3072`, decode keeps the full cache afterwards (20K prompt, same text: 63-66 vs 59-64 tok/s, 80.5% vs 76.7% cache hits). Only for single requests; multi-slot batches keep the normal chunk. |
 | `OCAK_QWEN4_NO_STAGE` | Qwen4 on Vulkan: prefill reads host-resident experts in place instead of copying each layer into VRAM staging buffers first. Default on for an APU / integrated GPU (there VRAM and host memory are the same RAM, so the copy is RAM to RAM) and off on discrete cards, where reading over PCIe is slower (RX 6700 XT, 787-token prompt: 378 vs 520 tok/s). `1` forces it, `0` keeps the copies. Output is bit-identical either way. |
-| `OCAK_MUSE_VISION_HOST` | auto | Where the vision encoder of Muse Glimmer (1.9 GB of weights) and of Inkling-2-Mini / Neutrino-2 (0.6 GB) keeps them: `1` host memory the GPU reads over the bus, `0` VRAM. By default VRAM when it has the weights plus 1 GiB free when the encoder loads (it loads at the first image, after the decoder), else host memory; oversubscribing VRAM makes the submit fail. Host memory costs ~0.4 s per image on PCIe 4.0. |
 | `OCAK_QWEN4_STAGE_OVERLAP` | Qwen4 on Vulkan: prefill copies the next host-resident layer's experts into a second VRAM staging set on the copy queue while the current layer computes (default on when the GPU has a second compute queue family and some experts live in host memory; about +30-38% prefill on a 12 GB card, bit-identical output; costs one layer of experts, ~416 MiB on UD-IQ4_XS, from the expert cache). `0` copies each layer just before use, as before. |
-| `OCAK_QWEN4_RAW_GTT` | `1` | `qwen4exp` on Vulkan: keeps unpooled raw indexer keys (`ix.raw`, 5.12 KB/token, written once per token and pooled every 16 tokens) in host-visible GTT instead of VRAM (+639 MiB VRAM at 131k context, raising 12 GB max_ctx from 336k to 531k); `0` keeps them in VRAM. |
-| `OCAK_QWEN4_GROW` | `1` | `qwen4exp` on Vulkan: `0` allocates the KV/indexer caches for the whole `--max-ctx` at load (the old behaviour); by default they start at 16k tokens and grow on demand, so a large `--max-ctx` costs nothing for short chats (docs/DESIGN-kv-grow.md). |
-| `OCAK_QWEN4_CAP0` | `16384` | First KV capacity in tokens when growing (tests use a small value to force tier crossings). |
-| `OCAK_QWEN4_SLOT_CAP0` | `2048` | `qwen4exp` on Vulkan: first KV capacity in tokens of each concurrent request's own cache set (it grows in doublings as that request needs; the request running when slots start keeps the solo caches). |
-| `OCAK_QWEN4_SLOT_GTT` | unset | `qwen4exp` on Vulkan: `1` puts every concurrent request's cache set in host-visible GTT (normally only when VRAM is full; tests the fallback). |
-| `OCAK_QWEN4_SHRINK` | `1` | `qwen4exp` on Vulkan: `0` keeps the grown KV capacity after a long request instead of shrinking back when the next request reuses nothing cached. |
+| `OCAK_QWEN4_RAW_GTT` | `qwen4exp` on Vulkan: keeps unpooled raw indexer keys (`ix.raw`, 5.12 KB/token, written once per token and pooled every 16 tokens) in host-visible GTT instead of VRAM (+639 MiB VRAM at 131k context, raising 12 GB max_ctx from 336k to 531k); `0` keeps them in VRAM. Default `1`. |
+| `OCAK_QWEN4_GROW` | `qwen4exp` on Vulkan: `0` allocates the KV/indexer caches for the whole `--max-ctx` at load (the old behaviour); by default they start at 16k tokens and grow on demand, so a large `--max-ctx` costs nothing for short chats (docs/DESIGN-kv-grow.md). Default `1`. |
+| `OCAK_QWEN4_CAP0` | First KV capacity in tokens when growing (tests use a small value to force tier crossings). Default `16384`. |
+| `OCAK_QWEN4_SLOT_CAP0` | `qwen4exp` on Vulkan: first KV capacity in tokens of each concurrent request's own cache set (it grows in doublings as that request needs; the request running when slots start keeps the solo caches). Default `2048`. |
+| `OCAK_QWEN4_SLOT_GTT` | `qwen4exp` on Vulkan: `1` puts every concurrent request's cache set in host-visible GTT (normally only when VRAM is full; tests the fallback). |
+| `OCAK_QWEN4_SHRINK` | `qwen4exp` on Vulkan: `0` keeps the grown KV capacity after a long request instead of shrinking back when the next request reuses nothing cached. Default `1`. |
 | `OCAK_QWEN4_MIN_SLOTS` | Qwen4 on Vulkan: the smallest per-layer VRAM expert cache the planner will build (default 12; below it the host-resident layers run uncached). With 9 layers resident on a 12 GB card, decode was 34.5 tok/s with no cache, 36.2 with 8 slots, 46.9 with 13 and 53.9 with 31. It used to be 24, which removed the cache for any `--max-ctx` above about 20k. |
 | `OCAK_QWEN4_PROF` | Qwen4 on Vulkan: print per-phase wall times per decoded token (CPU embed, upload, record, GPU + readback), dispatches/barriers per token and the expert-cache hit rate every 32 steps (`OCAK_GPU_PROFILE=1` adds per-kernel GPU times). `OCAK_QWEN4_TRACE=file` writes the routed expert ids per layer. |
-| `OCAK_NEMOCHONK_PROF` | NemoChonk on Vulkan: print the per-token decode split every 32 tokens (GPU work + readback before the CPU-expert layers, CPU expert time, final GPU wait, total) and the expert-cache hit rate when a cache exists. The load line shows the expert placement (VRAM / GTT / CPU-mmap layers and cache slots). |
-| `OCAK_NEMOCHONK_STREAM` | NemoChonk on Vulkan, when some MoE layers run from the CPU: `0` turns off the prefill stream buffer. Otherwise leftover VRAM (after the resident layers, up to the largest CPU-layer expert tensor) holds it, and a prefill chunk of 64+ tokens copies those layers' expert tensors through it, a range of experts at a time, and runs them as a grouped matmul on the GPU (CPU-layer time per 256-token chunk ~280 -> ~130 ms on IQ2_S). The GTT-layer expert cache gets what VRAM is left after it. |
-| `OCAK_NEMOCHONK_STREAM_MB` | Caps the NemoChonk prefill stream buffer (MiB); a tensor larger than the buffer is streamed in several expert ranges. |
-| `OCAK_NEMOCHONK_GTT_STAGE` | NemoChonk on Vulkan: `0` disables staging GTT-resident MoE layers through the VRAM stream buffer during prefill (from 256 tokens on a discrete AMD card, see `OCAK_MOE_STAGE_MIN`, else from 64); on by default (+7% 1K-token prefill). |
-| `OCAK_MOE_STAGE_MIN=N` | Vulkan, mixture-of-experts models with experts in host memory: a prompt (or its last chunk) of at least N tokens copies each such layer to VRAM first, a shorter one reads the experts it needs in place. Same output. Default on discrete AMD cards: 96 (GLM) to 256 (NemoChonk, Inkling), 160 for the rest, only for formats that read well in place (Q4_0, Q4_K, Q5_K, Q6_K, IQ4_XS, MXFP4, NVFP4, IQ2_XS); other cards always copy (`0`). Worth trying `160` on NVIDIA and Intel Arc: 40-150-token prompts got up to twice as fast on an RX 6700 XT. |
-| `OCAK_NEMOCHONK_PB` | NemoChonk on Vulkan: prefill chunk in tokens (32-1024, default 1024). Each chunk re-reads the GTT-resident experts over PCIe and streams the CPU-tier ones through VRAM, so larger chunks prefill faster (IQ2_S, 1024-token prompt: 256 -> 117, 1024 -> 169 tok/s); smaller ones need less VRAM for scratch buffers. |
-| `OCAK_GTT_RESERVE_MB` | NemoChonk on Vulkan: GTT headroom reserved for command submission and staging (default `768` MiB). |
-| `OCAK_NEMOCHONK_WARM_CPU` | NemoChonk on Vulkan (Unix): `0` disables the background `madvise(MADV_WILLNEED)` page-cache warm-up of CPU-mmap MoE layers after load (on by default to avoid cold random NVMe faults on short-prompt decode). |
-| `OCAK_COLD_READ` | Linux: weights that are not in memory yet are read with four parallel 2 MiB reads while they are copied to the GPU; a file larger than 60 % of the free RAM is read past the page cache. `0` goes back to page faults on the mapped file. |
-| `OCAK_EXPERT_CACHE` (Qwen4) | For Qwen4 the cache is sized from the VRAM left after the resident layers (up to 128 experts per host layer, each host layer gets the same number); `0` disables. `OCAK_EXPERT_CACHE_BYPASS=1` keeps the placement but skips the cache (to check that the cache is lossless). |
+| `OCAK_EXPERT_CACHE` (Qwen4) | For Qwen4 the cache is sized from the VRAM left after the resident layers (up to 128 experts per host layer, each host layer gets the same number); `0` disables. |
 | `OCAK_QWEN4_LAYERS` | Qwen4 (CPU and Vulkan): run only the first N layers (diagnostic, to compare hidden states with `OCAK_QWEN4_TOP=1`). |
 | `OCAK_QWEN4_MTP` | Qwen4 on Vulkan: the MTP head from `mtp-<model>.gguf` (carried inside the model file, else next to it as `mtp-` plus the model's file name, which for a split model is its first part; or `OCAK_MTP_FROM`, which wins) drives self-speculative decoding, on by default when the file exists; `0` turns it off. `OCAK_MTP_DRAFTS` (1-3, default 2 for Qwen4, adaptive with a 0.65 second-draft EMA threshold so low-acceptance prose backs off to 1 draft) sets the max drafts per step: with the updated head Unsloth published on 2026-12-07 (built into its UD-IQ4_XS file) and the default VRAM budget on a 12 GB card, adaptive 1-vs-2 drafting reaches 79-84 tok/s on prose/code and 109 tok/s on counting while matching 1 draft on low-acceptance story text (72.6 vs 72.5 tok/s); with expert VRAM pinned to 3000 or 1500 MB, `OCAK_MTP_DRAFTS=1` stays ahead. `OCAK_QWEN4_MTP_CACHE` is the head's VRAM expert cache (default 48 experts). Costs about 0.7 GiB of VRAM (fewer expert-cache slots). Measured against plain decoding: +12-20% on prose/code, up to +55% on predictable text. |
 | `OCAK_QWEN4_PREFILL_SPLIT` | Qwen4 on Vulkan: prefill chunks submit their command buffer every this many layers (default 8) instead of once per chunk. A whole chunk in one submission can run past the kernel's GPU hang timeout (amdgpu: 2 s by default) on long prompts and mid-range cards; the split costs no measurable prefill speed. |
 | `OCAK_QWEN4_SPLIT` | Qwen4 on Vulkan: decode-sized steps (1-4 tokens) submit the command buffer after this many layers (default 10; `0` = one submit at the end) and keep recording the rest, so the GPU starts while the CPU is still recording (about +4% decode). Their small inputs are recorded into the command buffer instead of separate upload submits. |
-| `OCAK_VK_SPLIT` | Vulkan decode (one token per step, every model except Qwen4, which has `OCAK_QWEN4_SPLIT`): submit the command buffer after this layer and keep recording the rest, so the GPU starts while the CPU is still recording. Default 4 for models of at least 8 layers (+4-9% decode on 1.7B-4B dense models, +5% on Gemma 4 E2B / E4B); `0` = one submit at the end. |
 | `OCAK_QWEN4_DEFER` | Qwen4 on Vulkan: `0` puts a barrier after every dispatch instead of only where the recording needs one (the default lets independent work in a phase overlap: about +4-6% decode). For debugging suspected races. |
 | `OCAK_QWEN4_NOBATCH` | Qwen4 on Vulkan: prefill one token at a time (diagnostic; the batched path is about 10x faster and agrees to within kernel noise). `OCAK_QWEN4_TOP=1` prints the top-6 log-probabilities after each prefill. |
-| `OCAK_VISION_CPU` | Force the CPU vision encoder (diagnostic: much slower than the Vulkan one, which matches it to within about 2%). |
 | `OCAK_QWEN4_DENSE` | Qwen4 on Vulkan: force dense attention even past ~2050 tokens (diagnostic; the model was trained with the sparse indexer, so this is less faithful). |
+| `OCAK_QWEN4_SLOT_PREFIX=1` | Qwen4 on Vulkan: opt into slot-path prefix reuse. A finished slot's evaluated token history and sequence state share the host/GTT LRU (`OCAK_PARK_SEQS`) with solo entries. A later slot must extend that entire evaluated history by at least one token. A shared system prompt alone is not enough. A hit consumes the entry; in-flight slots do not share live state. Off by default. |
+| `OCAK_QWEN4_IDLE_SHRINK_MS=N` | Qwen4 on Vulkan: how long after a long request the grown KV caches shrink back while nothing runs (default 30000); `0` keeps them until the next request. |
+
+### NemoChonk and Nemotron-H
+
+| Variable | Meaning |
+| :--- | :--- |
+| `OCAK_NEMOCHONK_PROF` | NemoChonk on Vulkan: print the per-token decode split every 32 tokens (GPU work + readback before the CPU-expert layers, CPU expert time, final GPU wait, total) and the expert-cache hit rate when a cache exists. The load line shows the expert placement (VRAM / GTT / CPU-mmap layers and cache slots). |
+| `OCAK_NEMOCHONK_STREAM` | NemoChonk on Vulkan, when some MoE layers run from the CPU: `0` turns off the prefill stream buffer. Otherwise leftover VRAM (after the resident layers, up to the largest CPU-layer expert tensor) holds it, and a prefill chunk of 64+ tokens copies those layers' expert tensors through it, a range of experts at a time, and runs them as a grouped matmul on the GPU (CPU-layer time per 256-token chunk ~280 -> ~130 ms on IQ2_S). The GTT-layer expert cache gets what VRAM is left after it. |
+| `OCAK_NEMOCHONK_STREAM_MB` | Caps the NemoChonk prefill stream buffer (MiB); a tensor larger than the buffer is streamed in several expert ranges. |
+| `OCAK_NEMOCHONK_GTT_STAGE` | NemoChonk on Vulkan: `0` disables staging GTT-resident MoE layers through the VRAM stream buffer during prefill (from 256 tokens on a discrete AMD card, see `OCAK_MOE_STAGE_MIN`, else from 64); on by default (+7% 1K-token prefill). |
+| `OCAK_NEMOCHONK_PB` | NemoChonk on Vulkan: prefill chunk in tokens (32-1024, default 1024). Each chunk re-reads the GTT-resident experts over PCIe and streams the CPU-tier ones through VRAM, so larger chunks prefill faster (IQ2_S, 1024-token prompt: 256 -> 117, 1024 -> 169 tok/s); smaller ones need less VRAM for scratch buffers. |
+| `OCAK_GTT_RESERVE_MB` | NemoChonk on Vulkan: GTT headroom reserved for command submission and staging (default `768` MiB). |
+| `OCAK_NEMOCHONK_WARM_CPU` | NemoChonk on Vulkan (Unix): `0` disables the background `madvise(MADV_WILLNEED)` page-cache warm-up of CPU-mmap MoE layers after load (on by default to avoid cold random NVMe faults on short-prompt decode). |
+| `OCAK_NEMOTRON_PB=N` | Nemotron-H and Granite 4 hybrids on Vulkan: prefill chunk in tokens (16-2048, default 1024). |
+| `OCAK_NEMOTRON_CACHE_SLOTS=N` | The same models: cached experts per host-resident layer to aim for (default 24). More of them speed up decoding and leave fewer whole layers in VRAM. |
+| `OCAK_NEMOTRON_PREFILL_SPLIT=N`, `OCAK_NEMOTRON_SPLIT=N` | The same models: layers per submission in prefill (default 8), and the layer after which a decode step submits its first part (default 6). |
+
+### Dory, ZAYA1, GigaChat 4, Raon-1, Nemotron-Labs-Diffusion
+
+| Variable | Meaning |
+| :--- | :--- |
 | `OCAK_DORY_LOOPS=N` | Dory 2.0: how often the looped layers run per token (1 to 4, default from the file: 4). Fewer loops are faster and less accurate: 110 / 77 / 59 / 48 tok/s with 1 / 2 / 3 / 4 on an RX 6700 XT. Read when the model loads. |
 | `OCAK_DORY_KV` | Dory 2.0: `per_loop` (default from the file) keeps a KV cache for every loop, `last_loop` one that each loop overwrites: less than half the KV memory with 4 loops, slightly different results. |
 | `OCAK_DORY_PB=N` | Dory 2.0 on Vulkan: prefill chunk in tokens (16-2048, default 512). |
@@ -247,6 +275,12 @@ Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
 | `OCAK_ZAYA_CANVAS=N`, `OCAK_ZAYA_DRAFTS=N` | Mask tokens per drafting pass (1-16, default 12) and tokens drafted from them (1-7, default 5). The model was trained with 16 and 7; on an RX 6700 XT that is 10% slower. |
 | `OCAK_DELTA_MLA_PB=N` | GigaChat 4 and Raon-1 on Vulkan: prefill chunk in tokens (16-2048, default 1024). Smaller chunks leave more VRAM for experts and read prompts more slowly. |
 | `OCAK_DELTA_MLA_CACHE_SLOTS=N` | GigaChat 4 and Raon-1 on Vulkan: cached experts per host-resident layer to aim for (default 48, Raon-1 24; at most 128); whole layers move to host memory to make room. More of them make decoding faster and prompts slower. |
+| `OCAK_DORY_SPLIT=N`, `OCAK_ZAYA_SPLIT=N`, `OCAK_DELTA_MLA_SPLIT=N` | The layer after which a decode step submits its first part, as `OCAK_VK_SPLIT` (default 12, 8 and 4). |
+
+### Conversations and concurrent requests
+
+| Variable | Meaning |
+| :--- | :--- |
 | `OCAK_NO_LINEAR_SNAP` | Qwen4, Nemotron-H, Dory, ZAYA1, GigaChat 4 and Raon-1: do not snapshot the linear state before the final assistant turn (disables prefix reuse between chat turns). |
 | `OCAK_LINEAR_SNAP_MIN=N` | Qwen4, Nemotron-H, Dory, ZAYA1, GigaChat 4 and Raon-1: shortest prefix (tokens before the final turn) that gets that snapshot (default 256). Taking it splits the prefill, an extra pass over the weights (~0.15-0.2 s on a 12 GB card with host-resident experts) that only a later, longer turn pays back. |
 | `OCAK_PARK_SEQS=N` | Qwen4, Nemotron, NemoChonk, Dory, ZAYA1, GigaChat 4 and Raon-1 (Vulkan): conversations kept in host memory (default 4, `0` off). A request that cannot continue the live sequence (an agent's title or summary call, another chat) first copies it (KV, indexer keys, DeltaNet state; ~90 MiB at 1.1K tokens, ~200 MiB at 7.8K) to host memory, and a later request that extends a parked conversation copies it back instead of evaluating its prompt again: an 8K-token agent conversation with a side request between turns took 0.55 s per turn instead of 7 s, same output. Least recently used ones go first. |
@@ -254,10 +288,19 @@ Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
 | `OCAK_PARK_RESERVE_MB=N` | RAM that parked conversations leave free (default 2048). With less available, nothing new is parked and each request first drops parked ones, least recently used first. |
 | `OCAK_SLOTS_MTP=0` | Disable native Qwen4 slot drafting and its extra per-slot buffers. Enabled by default with a native head; `OCAK_DISABLE_MTP` also disables it. Only an unconstrained lone text slot drafts. Row batching or interleaved hybrid prefill disables drafting for the remainder of that request. Solo generation is unchanged. |
 | `OCAK_SLOTS_MTP_WARM=0` | Skip prompt-tail warm-up for slot drafting (at most 256 evaluated rows). Does not disable drafting. Parked snapshots do not retain drafter buffers. |
-| `OCAK_QWEN4_SLOT_PREFIX=1` | Qwen4 on Vulkan: opt into slot-path prefix reuse. A finished slot's evaluated token history and sequence state share the host/GTT LRU (`OCAK_PARK_SEQS`) with solo entries. A later slot must extend that entire evaluated history by at least one token. A shared system prompt alone is not enough. A hit consumes the entry; in-flight slots do not share live state. Off by default. |
 | `OCAK_SWA_POOL=0` | Vulkan and HIP: turn off the sliding-window KV ring pool for Gemma 3/4 (SWA layers then use the full paged pool). On by default; see `docs/DESIGN-swa-kv-pool.md`. |
 | `OCAK_SWA_LEASES=N` | Number of SWA ring leases, i.e. concurrent sequences plus retained continuations (default 5, down to 2 when free VRAM is short, so that the rings do not cost context or push layers to host memory; further concurrent requests wait for a ring). Disk KV cache is off for models using the pool. |
-| `OCAK_HIP_TRACE_LAYERS=1` | Debug: no decode graph capture, per-layer hidden-state checksums. |
+
+### Weights, experts and images
+
+| Variable | Meaning |
+| :--- | :--- |
+| `OCAK_EMBD_VRAM=1` | HIP and Vulkan: keep a large untied `token_embd.weight` and Gemma 4's `per_layer_token_embd.weight` in VRAM. By default they live in host-visible memory (they are only gathered, one row per token): frees 400-550 MiB on 9B-27B Qwen models and ~1.8 GiB on Gemma 4 E2B / E4B, at the same speed. The VRAM that frees goes to resident layers when a dense model spills (Qwen3.8-27B Q2_K: 52 -> 55 of 64 layers in VRAM, decode +17%). |
+| `OCAK_MUSE_VISION_HOST` | Where the vision encoder of Muse Glimmer (1.9 GB of weights) and of Inkling-2-Mini / Neutrino-2 (0.6 GB) keeps them: `1` host memory the GPU reads over the bus, `0` VRAM. By default VRAM when it has the weights plus 1 GiB free when the encoder loads (it loads at the first image, after the decoder), else host memory; oversubscribing VRAM makes the submit fail. Host memory costs ~0.4 s per image on PCIe 4.0. |
+| `OCAK_MOE_STAGE_MIN=N` | Vulkan, mixture-of-experts models with experts in host memory: a prompt (or its last chunk) of at least N tokens copies each such layer to VRAM first, a shorter one reads the experts it needs in place. Same output. Default on discrete AMD cards: 96 (GLM) to 256 (NemoChonk, Inkling), 160 for the rest, only for formats that read well in place (Q4_0, Q4_K, Q5_K, Q6_K, IQ4_XS, MXFP4, NVFP4, IQ2_XS); other cards always copy (`0`). Worth trying `160` on NVIDIA and Intel Arc: 40-150-token prompts got up to twice as fast on an RX 6700 XT. |
+| `OCAK_COLD_READ` | Linux: weights that are not in memory yet are read with four parallel 2 MiB reads while they are copied to the GPU; a file larger than 60 % of the free RAM is read past the page cache. `0` goes back to page faults on the mapped file. |
+| `OCAK_VK_SPLIT` | Vulkan decode (one token per step, every model except Qwen4, which has `OCAK_QWEN4_SPLIT`): submit the command buffer after this layer and keep recording the rest, so the GPU starts while the CPU is still recording. Default 4 for models of at least 8 layers (+4-9% decode on 1.7B-4B dense models, +5% on Gemma 4 E2B / E4B); `0` = one submit at the end. |
+| `OCAK_VISION_CPU` | Force the CPU vision encoder (diagnostic: much slower than the Vulkan one, which matches it to within about 2%). |
 
 ### Profiling and debugging
 
@@ -273,6 +316,10 @@ Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
 | `OCAK_MTP_PROFILE=1` | Print speculative decoding statistics and timings. |
 | `OCAK_MTP_NOFILL=1` | Experiment: skip refilling the draft head's KV for accepted tokens. |
 | `OCAK_VK_VALIDATION=1` | Enable the Vulkan validation layer (needs it installed). |
+| `OCAK_VK_PIPELINE_CACHE=0` | Vulkan: do not keep the driver's compiled pipelines in `$XDG_CACHE_HOME/ocak/vk` between runs. |
+| `OCAK_VK_TRACE_LAYERS=1`, `OCAK_CPU_TRACE_LAYERS=1` | Print statistics of the hidden state after every layer, to compare backends. |
+| `OCAK_CPU_Q8=0`, `OCAK_CPU_NO_BATCH=1` | CPU backend: the 32-bit float kernels instead of the integer ones; prompts token by token. Both are much slower. |
+| `OCAK_BATCH_PREFILL_CHUNK=N` | Most prompt tokens a new request evaluates between two tokens of the running ones (default: the model's own chunk). Smaller chunks keep running replies smoother and read prompts slower. |
 
 ### Tests and benchmarks
 

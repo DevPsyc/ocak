@@ -1644,3 +1644,45 @@ async fn completions_reject_too_many_or_too_long_stop_sequences() {
     assert_ne!(status, StatusCode::BAD_REQUEST, "{body}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn invalid_json_schema_is_rejected_before_model_loading() {
+    let dir = std::env::temp_dir().join(format!("ocak-chat-schema-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf(&dir.join("tiny.gguf"));
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    }));
+    let send = |response_format: Value| {
+        let app = app.clone();
+        async move {
+            let body = json!({
+                "model": "tiny",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 1,
+                "response_format": response_format,
+            });
+            call(&app, "POST", "/v1/chat/completions", Some(body)).await
+        }
+    };
+    let (status, body) = send(json!({ "type": "json_schema" })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("json_schema.schema"), "{body}");
+    let (status, body) = send(json!({
+        "type": "json_schema",
+        "json_schema": { "schema": { "allOf": [{ "type": "string" }] } }
+    }))
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("unsupported json_schema"), "{body}");
+    // A valid schema passes the checks (the fake model then fails to load on its own path).
+    let (status, body) = send(json!({
+        "type": "json_schema",
+        "json_schema": { "schema": { "type": "object", "properties": { "a": { "type": "string" } } } }
+    }))
+    .await;
+    assert_ne!(status, StatusCode::BAD_REQUEST, "{body}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

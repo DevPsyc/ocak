@@ -356,20 +356,6 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     }
     let tool_defs = tool_choice.filter(all_tools);
     let has_tools = !tool_defs.is_empty();
-    let (fam, multi_slot) = match st.ensure_native(&entry).await {
-        Ok(m) => m,
-        Err(e) => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
-    };
-
-    let images = if has_image_parts(&req.messages) {
-        match st.prepare_images(&entry, &req.messages, false).await {
-            Ok(v) => v,
-            Err((code, msg)) => return oai_error(code, msg),
-        }
-    } else {
-        Vec::new()
-    };
-
     let json_mode = req
         .response_format
         .as_ref()
@@ -406,6 +392,20 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
         },
         None => None,
     };
+    let (fam, multi_slot) = match st.ensure_native(&entry).await {
+        Ok(m) => m,
+        Err(e) => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    let images = if has_image_parts(&req.messages) {
+        match st.prepare_images(&entry, &req.messages, false).await {
+            Ok(v) => v,
+            Err((code, msg)) => return oai_error(code, msg),
+        }
+    } else {
+        Vec::new()
+    };
+
     let sampler = build_sampler(&st, &entry.id, &req);
     let id = format!("chatcmpl-{}", Uuid::new_v4());
     let created = unix_now();

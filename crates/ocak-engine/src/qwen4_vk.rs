@@ -3174,19 +3174,44 @@ impl Qwen4VkExec {
             rec.swiglu(&b.sh_g, 0, &b.sh_u, 0, &b.sh_mid, 0, bt * l.gate_sh.m);
         }
         let grouped = !multi && Self::grouped_for(e, bt);
-        let cache_bias = std::env::var("OCAK_CACHE_ROUTE_BIAS")
-            .ok()
-            .and_then(|v| v.parse::<f32>().ok())
-            .filter(|&v| v.is_finite() && v >= 0.0)
-            .unwrap_or(0.0);
-        let miss_skip = std::env::var("OCAK_MISS_SKIP_THRESH")
-            .ok()
-            .and_then(|v| v.parse::<f32>().ok())
-            .filter(|&v| v.is_finite() && v > 0.0)
-            .unwrap_or(0.0);
-        if (cache_bias > 0.0 || miss_skip > 0.0) && !grouped {
+        static CACHE_BIAS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        static MISS_SKIP: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        static K_ACTIVE_MIN_LAYER: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        static K_ACTIVE_CFG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let cache_bias = *CACHE_BIAS.get_or_init(|| {
+            std::env::var("OCAK_CACHE_ROUTE_BIAS")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|&v| v.is_finite() && v >= 0.0)
+                .unwrap_or(0.0)
+        });
+        let miss_skip = *MISS_SKIP.get_or_init(|| {
+            std::env::var("OCAK_MISS_SKIP_THRESH")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|&v| v.is_finite() && v > 0.0)
+                .unwrap_or(0.0)
+        });
+        let k_active_min_layer = *K_ACTIVE_MIN_LAYER.get_or_init(|| {
+            std::env::var("OCAK_EXPERT_K_ACTIVE_MIN_LAYER")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0)
+        });
+        let k_active_cfg = *K_ACTIVE_CFG.get_or_init(|| {
+            std::env::var("OCAK_EXPERT_K_ACTIVE")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(0)
+        });
+        let k_active = if il >= k_active_min_layer && k_active_cfg > 0 && k_active_cfg < n_used && !grouped && e.cache.is_some() {
+            k_active_cfg
+        } else {
+            0
+        };
+        if (cache_bias > 0.0 || miss_skip > 0.0 || k_active > 0) && !grouped {
             if let Some(c) = &e.cache {
-                rec.moe_topk_softmax_cecar_batch(&b.router, &b.top_ids, &b.top_w, n_exp, n_used, 1.0, &c.state, cache_bias, miss_skip, bt);
+                rec.moe_topk_softmax_cecar_batch(&b.router, &b.top_ids, &b.top_w, n_exp, n_used, 1.0, &c.state, cache_bias, miss_skip, k_active, bt);
             } else {
                 rec.moe_topk_softmax_batch(&b.router, &b.top_ids, &b.top_w, n_exp, n_used, 1.0, None, bt);
             }
@@ -3297,6 +3322,7 @@ impl Qwen4VkExec {
                 Some(c) => (&b.cache_ids, &c.bufs[0], &c.bufs[1], &c.bufs[2]),
                 None => (&b.top_ids, &e.gate.buf, &e.up.buf, &e.down.buf),
             };
+            let n_run = if k_active > 0 { k_active } else { n_used };
             for t in 0..bt {
                 let y_off = (t * n_used * n_ffe) as u64;
                 let x_off = (t * ne) as u64;
@@ -3305,7 +3331,7 @@ impl Qwen4VkExec {
                     wg,
                     ids,
                     t * n_used,
-                    n_used,
+                    n_run,
                     &b.mixed,
                     x_off,
                     0,
@@ -3320,7 +3346,7 @@ impl Qwen4VkExec {
                     wu,
                     ids,
                     t * n_used,
-                    n_used,
+                    n_run,
                     &b.mixed,
                     x_off,
                     0,
@@ -3336,7 +3362,8 @@ impl Qwen4VkExec {
                 // Uncached layer: the shared expert's down projection ran with the gate/up matvecs.
                 rec.mul_head_sigmoid_batch(&b.sh_out, &b.sg, 1, l.down_sh.m, bt);
             }
-            rec.swiglu(&b.e_gate, 0, &b.e_up, 0, &b.e_act, 0, bt * n_used * n_ffe);
+            let swiglu_len = if bt == 1 && n_run < n_used { n_run * n_ffe } else { bt * n_used * n_ffe };
+            rec.swiglu(&b.e_gate, 0, &b.e_up, 0, &b.e_act, 0, swiglu_len);
             rec.barrier();
             for t in 0..bt {
                 let a_off = (t * n_used * n_ffe) as u64;
@@ -3345,7 +3372,7 @@ impl Qwen4VkExec {
                     wd,
                     ids,
                     t * n_used,
-                    n_used,
+                    n_run,
                     &b.e_act,
                     a_off,
                     n_ffe,

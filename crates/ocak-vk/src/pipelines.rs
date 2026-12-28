@@ -1068,7 +1068,7 @@ impl Pipelines {
                 include_bytes!(concat!(env!("OUT_DIR"), "/moe_topk_softmax.spv")),
                 "moe_topk_softmax",
                 4,
-                24,
+                28,
             )?,
             qmv_nvfp4_id: bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_nvfp4_id.spv")), "qmv_nvfp4_id", 4, 32)?,
             qmv_q4_k_id: bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_q4_k_id.spv")), "qmv_q4_k_id", 4, 32)?,

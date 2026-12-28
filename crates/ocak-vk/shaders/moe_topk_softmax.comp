@@ -20,6 +20,7 @@ layout(push_constant) uniform PC {
     uint use_escale;
     float cache_bias;
     float miss_skip;
+    uint k_active;
 } pc;
 shared float wv[2][16];
 shared uint wi[2][16];
@@ -32,7 +33,7 @@ void main() {
     uint lg_off = b * pc.n_exp;
     uint out_off = b * pc.n_used;
     bool alive = e < pc.n_exp;
-    bool cecar = (pc.use_escale == 2u) && (pc.cache_bias > 0.0 || pc.miss_skip > 0.0);
+    bool cecar = (pc.use_escale == 2u) && (pc.cache_bias > 0.0 || pc.miss_skip > 0.0 || pc.k_active > 0u);
     float orig_v = -3.402823466e38;
     float v = -3.402823466e38;
     if (alive) {
@@ -89,11 +90,13 @@ void main() {
         for (uint k = 0u; k < pc.n_used; k++) wsum += exp(sel_p[k] - m0);
         float w_raw = exp(sel_p[e] - m0) / (wsum + 1e-20);
         uint id = sel_id[e];
+        // arXiv:2609.04575: decouple active set (top-k1) from normalization set (top-k2 = n_used).
+        // Inactive tail experts redirect to sel_id[0] with weight 0.0 (zero extra PCIe fill).
+        bool drop_k = (pc.use_escale == 2u) && pc.k_active > 0u && pc.k_active < pc.n_used && e >= pc.k_active;
         // CASE: skip low-contribution cold experts (rank >= min_keep, not cached, weight < miss_skip).
-        // Redirect skipped id to sel_id[0] with weight 0.0 so moe_cache_resolve copies 0 bytes over PCIe.
         uint min_keep = max(4u, pc.n_used / 2u);
-        bool skip_cold = cecar && pc.miss_skip > 0.0 && e >= min_keep
-            && floatBitsToUint(escale[1u + id]) == 0u && w_raw < pc.miss_skip;
+        bool skip_cold = drop_k || (cecar && pc.miss_skip > 0.0 && e >= min_keep
+            && floatBitsToUint(escale[1u + id]) == 0u && w_raw < pc.miss_skip);
         sel_w[e] = skip_cold ? 0.0 : w_raw;
         if (skip_cold) {
             ids[out_off + e] = sel_id[0];

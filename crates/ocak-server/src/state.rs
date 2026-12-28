@@ -168,6 +168,20 @@ fn speech_cannot_chat(entry: &CatalogEntry) -> String {
     )
 }
 
+/// Why a model that is not a chat decoder cannot answer chat requests.
+pub(crate) fn not_a_chat_model(entry: &CatalogEntry) -> Option<String> {
+    if entry.is_reranker {
+        return Some(format!("`{}` scores documents and cannot chat; send text to /v1/rerank", entry.id));
+    }
+    if entry.is_decision {
+        return Some(format!(
+            "`{}` answers typed questions and cannot chat; send requests to /v1/systemone",
+            entry.id
+        ));
+    }
+    None
+}
+
 /// `--sleep-idle-seconds` unless set, and what replaces it on an APU running on battery.
 const DEFAULT_SLEEP_SECS: u64 = 120;
 const BATTERY_SLEEP_SECS: u64 = 30;

@@ -286,6 +286,9 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     let Some(entry) = st.find_model(&req.model) else {
         return oai_error(StatusCode::NOT_FOUND, format!("unknown model {}", req.model));
     };
+    if let Some(e) = not_a_chat_model(&entry) {
+        return oai_error(StatusCode::BAD_REQUEST, e);
+    }
 
     if st.engine_kind(&entry) != "native-vulkan" {
         return match st.ensure_bridge(&entry).await {
@@ -839,6 +842,9 @@ pub(crate) async fn completions(State(st): State<Arc<AppState>>, Json(req): Json
     let Some(entry) = st.find_model(&req.model) else {
         return oai_error(StatusCode::NOT_FOUND, "model not found");
     };
+    if let Some(e) = not_a_chat_model(&entry) {
+        return oai_error(StatusCode::BAD_REQUEST, e);
+    }
     let prompt = match &req.prompt {
         Value::String(s) => s.clone(),
         Value::Array(a) => match a.first() {

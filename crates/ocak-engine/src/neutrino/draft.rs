@@ -13,6 +13,9 @@ use std::sync::Arc;
 /// Tokens per answer of the head; it was trained for up to 7.
 const DRAFTS: usize = 3;
 const MAX_DRAFTS: usize = 7;
+/// A draft is only checked while the head's probabilities up to it multiply to this. Checking costs about a sixth of a plain
+/// step per token, but the head is surer than it is right.
+const SURE: f32 = 0.6;
 /// Tokens that `inject` takes at a time.
 const CHUNK: usize = 256;
 /// Room in the rings besides the window: drafts, and verified tokens that were rejected.
@@ -149,6 +152,8 @@ struct Step {
     act: Buffer,
     logits: Buffer,
     ids: Buffer,
+    /// Probability of each of `ids`.
+    probs: Buffer,
 }
 
 pub(crate) struct DraftHead {
@@ -321,6 +326,7 @@ impl DraftHead {
                 act: mk(s.n_ff)?,
                 logits: mk(s.n_vocab)?,
                 ids: mk(MAX_DRAFTS)?,
+                probs: mk(MAX_DRAFTS)?,
             },
             end: 0,
             drafts: drafts.unwrap_or(DRAFTS).clamp(1, MAX_DRAFTS),
@@ -484,11 +490,21 @@ impl DraftHead {
             self.output.mul(&mut rec, &b.xn, 0, &b.logits, 0, 1);
             rec.barrier();
             rec.argmax_at(&b.logits, 0, &b.ids, i as u32, s.n_vocab as u32);
+            rec.top_prob(&b.logits, 0, &b.probs, i as u32, s.n_vocab as u32);
             rec.barrier();
         }
-        let mut best = vec![0u32; n];
-        rec.finish_and_read(&mut [(&b.ids, 0, bytemuck::cast_slice_mut(&mut best))])
-            .map_err(backend)?;
+        let (mut best, mut probs) = (vec![0u32; n], vec![0.0f32; n]);
+        rec.finish_and_read(&mut [
+            (&b.ids, 0, bytemuck::cast_slice_mut(&mut best)),
+            (&b.probs, 0, bytemuck::cast_slice_mut(&mut probs)),
+        ])
+        .map_err(backend)?;
+        let mut all = 1.0;
+        let sure = probs.iter().take_while(|&&p| {
+            all *= p;
+            all >= SURE
+        });
+        best.truncate(sure.count());
         Ok(best.into_iter().map(|i| self.ids[i as usize]).collect())
     }
 }

@@ -598,6 +598,27 @@ fn vk_argmax_first_max() {
 }
 
 #[test]
+fn vk_top_prob_matches_softmax() {
+    let c = ctx();
+    let mut rng = Lcg(2025);
+    for n in [7usize, 300, 32_826] {
+        let mut x: Vec<f32> = (0..n + 3).map(|_| rng.f() * 4.0).collect();
+        x[3 + n / 2] = 9.0;
+        x[0] = 90.0; // before the offset
+        let bx = c.create_device_buffer((x.len() * 4) as u64).unwrap();
+        c.upload(&bx, 0, bytemuck::cast_slice(&x)).unwrap();
+        let bo = c.create_device_buffer(16).unwrap();
+        let mut rec = c.begin();
+        rec.top_prob(&bx, 3, &bo, 1, n as u32);
+        rec.finish_and_wait().unwrap();
+        let mut out = [0f32; 2];
+        c.download(&bo, 0, bytemuck::cast_slice_mut(&mut out)).unwrap();
+        let want = 1.0 / x[3..].iter().map(|&v| (v - 9.0).exp()).sum::<f32>();
+        assert!((out[1] - want).abs() < 1e-3 * want, "n={n}: {} != {want}", out[1]);
+    }
+}
+
+#[test]
 fn vk_row_tiled_matvec_matches_single_bitwise() {
     // The kernel that takes 4 rows per subgroup (qmv_q8r.comp) against the one-token matvec, with a last group of 1 row.
     let c = ctx();

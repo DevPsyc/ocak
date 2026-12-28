@@ -370,6 +370,12 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// `out[out_idx]` = the softmax probability of the largest of `x[x_off .. x_off + n]`.
+    pub fn top_prob(&mut self, x: &Buffer, x_off: u64, out: &Buffer, out_idx: u32, n: u32) {
+        let pc = [off_u32(x_off), n, out_idx];
+        self.dispatch_raw(&self.ctx.pipelines.top_prob, &[x.buf, out.buf], bytemuck::cast_slice(&pc), 1, 1, 1);
+    }
+
     pub fn add(&mut self, a: &Buffer, a_off: u64, b: &Buffer, b_off: u64, n: u32) {
         let pc = [off_u32(a_off), off_u32(b_off), n];
         let (gx, gy) = groups_1d(n, 256);

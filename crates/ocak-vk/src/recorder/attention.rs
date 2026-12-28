@@ -743,7 +743,9 @@ impl<'a> Recorder<'a> {
 
     /// Split attention of single tokens whose keys and values are stored: all their partial passes side by side, then a
     /// merge for each. Row `i` of `out` gets the result of `rows[i]`. `bufs`: q, relative positions, sinks, their clips and
-    /// bias, and the caches, as `inkling_attn` takes them.
+    /// bias, and the caches, as `inkling_attn` takes them. Without a sliding window, tokens that split their keys the same
+    /// way share a dispatch in which they read each key range side by side: at 45K tokens the reads of one token (1.5 GB
+    /// for all layers of Neutrino-2) are limited by VRAM, and the others then find them in the GPU's caches.
     fn inkling_attn_rows(&mut self, a: &InklingAttn, bufs: [&Buffer; 8], gate: &Buffer, out: &Buffer, rows: &[InklingRow]) {
         const HD: u32 = 128;
         let bytes = rows.iter().map(|r| a.part_floats(r.pos)).sum::<u64>() * 4;
@@ -753,11 +755,18 @@ impl<'a> Recorder<'a> {
         }
         let scratch = self.ctx.attn_scratch;
         let mut parts = Vec::with_capacity(rows.len());
-        for r in rows {
+        let [q, rel, sinks, q_clip, r_clip, r_bias, k, v] = bufs.map(|b| b.buf);
+        let bound = [q, rel, sinks, q_clip, r_clip, r_bias, k, v, scratch];
+        let mut rest = rows;
+        while let Some(r) = rest.first() {
             let part_off = off_u32(self.scratch_cursor / 4);
-            self.scratch_cursor += a.part_floats(r.pos) * 4;
             let (t_start, chunk, splits) = a.ranges(r.pos);
-            let pc = [
+            let alike = |o: &&InklingRow| !a.is_swa && a.ranges(o.pos) == (t_start, chunk, splits);
+            let n = rest.iter().take_while(alike).count().clamp(1, CONV_LOG as usize);
+            let part_stride = splits * a.n_head * (HD + 2);
+            self.scratch_cursor += n as u64 * part_stride as u64 * 4;
+            parts.extend((0..n as u32).map(|i| (splits, part_off + i * part_stride)));
+            let mut pc = vec![
                 r.q_off,
                 r.r_off,
                 r.s_off,
@@ -776,16 +785,18 @@ impl<'a> Recorder<'a> {
                 chunk,
                 part_off,
             ];
-            let [q, rel, sinks, q_clip, r_clip, r_bias, k, v] = bufs.map(|b| b.buf);
-            self.dispatch_raw(
-                &self.ctx.pipelines.inkling_attn_split,
-                &[q, rel, sinks, q_clip, r_clip, r_bias, k, v, scratch],
-                bytemuck::cast_slice(&pc),
-                a.n_head_kv,
-                splits,
-                1,
-            );
-            parts.push((splits, part_off));
+            if n > 1 {
+                let o = &rest[1];
+                pc.extend([o.q_off - r.q_off, o.r_off - r.r_off, o.s_off - r.s_off, part_stride]);
+                pc.extend((0..CONV_LOG as usize).map(|i| rest[i.min(n - 1)].tau.to_bits()));
+                pc.push(n as u32);
+                let p = &self.ctx.pipelines.inkling_attn_split_rows;
+                self.dispatch_raw(p, &bound, bytemuck::cast_slice(&pc), (n as u32).div_ceil(2), a.n_head_kv, splits);
+            } else {
+                let p = &self.ctx.pipelines.inkling_attn_split;
+                self.dispatch_raw(p, &bound, bytemuck::cast_slice(&pc), a.n_head_kv, splits, 1);
+            }
+            rest = &rest[n..];
         }
         self.dep_barrier();
         for (i, (r, (splits, part_off))) in rows.iter().zip(parts).enumerate() {

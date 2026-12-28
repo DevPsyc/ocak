@@ -22,7 +22,7 @@ const PREFILL_256_48K_SHARED: u32 = 43_584;
 const PREFILL_512_SHARED: u32 = 50_496;
 
 const BIDIR_96_SHARED: u32 = 35_136;
-const INKLING_SPLIT_SHARED: u32 = 33_280;
+const INKLING_SPLIT_SHARED: u32 = 33_024;
 
 /// The modules above 32 KB of shared memory, the least any supported device is expected to have, with their size.
 /// `Pipelines::create` must replace each on devices that have less (checked by `shader_limits`).
@@ -34,6 +34,7 @@ pub(crate) const OVER_32K: &[(&str, u32)] = &[
     ("attention_prefill_512", PREFILL_512_SHARED),
     ("attention_bidir_96", BIDIR_96_SHARED),
     ("inkling_attn_split", INKLING_SPLIT_SHARED),
+    ("inkling_attn_split_rows", INKLING_SPLIT_SHARED),
 ];
 
 /// Contexts up to this many tokens use `attention_prefill_short`.
@@ -244,6 +245,7 @@ pub(crate) struct Pipelines {
     pub(crate) inkling_conv_log: PipelineBundle,
     pub(crate) hist_back: PipelineBundle,
     pub(crate) tap_mix: PipelineBundle,
+    pub(crate) top_prob: PipelineBundle,
     pub(crate) inkling_attn: PipelineBundle,
     /// Tiled prefill matmul, indexed by `qmmt_index`.
     pub(crate) qmmt: Vec<PipelineBundle>,
@@ -263,6 +265,7 @@ pub(crate) struct Pipelines {
     pub(crate) inkling_attn_prefill_f2: Option<PipelineBundle>,
     pub(crate) mla_attn_prefill: PipelineBundle,
     pub(crate) inkling_attn_split: PipelineBundle,
+    pub(crate) inkling_attn_split_rows: PipelineBundle,
     pub(crate) inkling_attn_merge: PipelineBundle,
     /// mla_attn_prefill.comp -DFDOT2 (when VK_VALVE_shader_mixed_float_dot_product is present).
     pub(crate) mla_attn_prefill_f2: Option<PipelineBundle>,
@@ -475,6 +478,7 @@ impl Pipelines {
             &self.inkling_conv_log,
             &self.hist_back,
             &self.tap_mix,
+            &self.top_prob,
             &self.inkling_attn,
             &self.argmax,
         ]
@@ -515,6 +519,7 @@ impl Pipelines {
             &self.inkling_attn_prefill,
             &self.mla_attn_prefill,
             &self.inkling_attn_split,
+            &self.inkling_attn_split_rows,
             &self.inkling_attn_merge,
             &self.attention_prefill_128,
             &self.attention_prefill_256,
@@ -1099,6 +1104,7 @@ impl Pipelines {
                 56,
             )?,
             tap_mix: bp(include_bytes!(concat!(env!("OUT_DIR"), "/tap_mix.spv")), "tap_mix", 3, 16)?,
+            top_prob: bp(include_bytes!(concat!(env!("OUT_DIR"), "/top_prob.spv")), "top_prob", 2, 12)?,
             hist_back: bp(include_bytes!(concat!(env!("OUT_DIR"), "/hist_back.spv")), "hist_back", 2, 16)?,
             inkling_conv: bp(include_bytes!(concat!(env!("OUT_DIR"), "/inkling_conv.spv")), "inkling_conv", 5, 48)?,
             inkling_attn: bp(
@@ -1359,6 +1365,21 @@ impl Pipelines {
                     "inkling_attn_split_32k",
                     9,
                     68,
+                )?
+            },
+            inkling_attn_split_rows: if shared_max >= INKLING_SPLIT_SHARED {
+                bp(
+                    include_bytes!(concat!(env!("OUT_DIR"), "/inkling_attn_split_rows.spv")),
+                    "inkling_attn_split_rows",
+                    9,
+                    120,
+                )?
+            } else {
+                bp(
+                    include_bytes!(concat!(env!("OUT_DIR"), "/inkling_attn_split_rows_32k.spv")),
+                    "inkling_attn_split_rows_32k",
+                    9,
+                    120,
                 )?
             },
             inkling_attn_merge: bp(

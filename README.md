@@ -83,7 +83,7 @@ RX 6700 XT, Vulkan backend, `ocak bench --prompt-tokens 512 --decode-tokens 64` 
 | Qwen3.5-4B Q4_K_M | 2.6 GiB | 2275 | 106 |
 | Gemma 4 E4B Q4_K_M | 4.6 GiB | 1893 | 90 |
 | gpt-oss-20b Q4_K_M (MoE) | 10.8 GiB | 1683 | 109 |
-| Neutrino-2 (26B MoE compressed to 1.5 bits), with its draft head | 4.9 GiB | 1386 | 67, with drafts 83-123 |
+| Neutrino-2 (26B MoE compressed to 1.5 bits), with its draft head | 4.9 GiB | 1386 | 67, with drafts 86-125 |
 | Ornith-1.5-9B Q4_K_M (with MTP, 2026-12-14) | 5.4 GiB | 1122 | 122 |
 | Xing4.0-29B-A4B IQ3_M (MoE) | 12.9 GiB | 1054 | 56 |
 | Nemotron-Labs-Cascade-3-30B-A3B IQ4_XS (MoE, VRAM + host) | 17.0 GiB | 1074 | 89 |

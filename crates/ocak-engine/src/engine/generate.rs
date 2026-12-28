@@ -130,12 +130,13 @@ impl NativeEngine {
 
     /// `generate` that moves to a slot as soon as `yield_now` returns true (asked between tokens), so that a request
     /// arriving during a long answer does not wait for its end. Nothing is evaluated again and the output does not
-    /// change. Only for models where `can_hand_over` is true; others, and image requests, run to the end.
+    /// change. Only for models where `can_hand_over` is true; others, and requests with images
+    /// where slots do not take them (`needs_solo`), run to the end.
     pub fn generate_yielding<F>(&mut self, req: &GenRequest, on_chunk: F, yield_now: &dyn Fn() -> bool) -> Result<Generated, EngineError>
     where
         F: FnMut(u32, &str) -> bool,
     {
-        if !self.can_hand_over() || !req.images.is_empty() {
+        if !self.can_hand_over() || (!req.images.is_empty() && !self.linear_image_reuse()) {
             return self.generate(req, on_chunk).map(Generated::Done);
         }
         // Slots opened earlier may have left a RoPE offset behind.
@@ -1598,7 +1599,7 @@ impl NativeEngine {
                 lp_k: req.logprobs,
                 logprobs: lp_out,
                 rope_delta: 0,
-                cache_keys: Vec::new(),
+                cache_keys,
                 mtp_ok,
                 mtp_paused: false,
                 solo_mtp_pos: use_mtp.then_some(mtp_pos),
@@ -1635,7 +1636,7 @@ impl NativeEngine {
                 if upto >= prompt_len && !linear_dirty {
                     self.linear_cached = keys;
                 }
-                if eval_len.saturating_sub(prompt_len) <= 256 {
+                if end_snap_holds(&self.cfg.arch, eval_len.saturating_sub(prompt_len)) {
                     self.linear_snap = pending_snap;
                 }
             }
@@ -1646,8 +1647,6 @@ impl NativeEngine {
             if !linear_dirty {
                 self.linear_cached = tokens[..eval_len.min(tokens.len())].to_vec();
             }
-            // The sliding-window ring is only intact for the snapshot position while the generation
-            // stayed within its slack (n_swa + 16 + chunk; 256 is below every executor's).
             // A request that resumed at (or rewrote) the previous turn-start snapshot's prefix, but took no snapshot
             // of its own, keeps that one: the position-indexed KV below it holds the same tokens again. Regenerating
             // a reply sends the same prompt, which resumes at the snapshot and so has no later point to take.
@@ -1655,7 +1654,7 @@ impl NativeEngine {
                 .linear_snap
                 .take()
                 .filter(|(st, _)| turn_snap_arch(&self.cfg.arch) && tokens.len() >= st.len() && tokens[..st.len()] == st[..]);
-            if eval_len.saturating_sub(prompt_len) <= 256 || self.cfg.arch != "inkling2_loop" {
+            if end_snap_holds(&self.cfg.arch, eval_len.saturating_sub(prompt_len)) {
                 self.linear_snap = pending_snap.or(keep);
             }
         }

@@ -222,11 +222,11 @@ request, thinking off means a short reasoning on gpt-oss, Muse Glimmer and Neutr
 
 **Concurrency.** Up to 8 requests for the same dense or mixture-of-experts model are
 batched into one forward pass per step (continuous batching). The same holds for the hybrid
-models (LFM, Qwen3.5 / 3.8, Qwen4, and on Vulkan Nemotron-H, NemoChonk, Dory, ZAYA1, GigaChat 4 and Raon-1), each sequence needing extra VRAM for its
-recurrent state (~150 MiB on a 27B model; on Qwen4 its own KV and indexer caches too, about 100 MiB at 2k tokens); a lone request keeps speculative decoding and prefix
+models (LFM, Qwen3.5 / 3.8, Qwen4, and on Vulkan Nemotron-H, NemoChonk, Dory, ZAYA1, GigaChat 4, Raon-1, Inkling-2-Mini and Neutrino-2), each sequence needing extra VRAM for its
+recurrent state (~150 MiB on a 27B model; on Qwen4 its own KV and indexer caches too, about 100 MiB at 2k tokens; on Inkling-2-Mini and Neutrino-2 about 130 MiB per 1k tokens, less after the first few thousand); a lone request keeps speculative decoding and prefix
 reuse, and requests that queue up behind a running one are then decoded together (image requests on these models
-always run alone, after the running batch). Xing, GLM-4.7-Flash and the other
-`deepseek2` models, Inkling and Neutrino-2 run one request at a time; further requests queue.
+always run alone, after the running batch, except on Inkling-2-Mini and Neutrino-2). Xing, GLM-4.7-Flash and the other
+`deepseek2` models run one request at a time; further requests queue.
 
 **Errors.** OpenAI routes return `{"error": {"message", "type", "code"}}`, the Anthropic route
 returns `{"type": "error", "error": {"type", "message"}}`. Request bodies may be up to 64 MB.

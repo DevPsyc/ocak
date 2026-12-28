@@ -13,7 +13,7 @@ use crate::delta_mla_exec::{cpu_experts, Delta, DeltaMlaCfg, Ffn, Layer, Mixer, 
 use crate::exec::{EngineError, Executor, Out, SlotStep};
 use crate::expert_cache::{copy_experts_first, CacheTotals, ExpertCache, MAX_IDS, MAX_SLOTS};
 use crate::nemochonk_vk::{upload_experts, upload_f32, upload_weight, WeightBuf};
-use crate::seq_store::{RowSeq, SeqSet, SeqShape, SeqStore, PAGE_TOKENS};
+use crate::seq_store::{RowSeq, SeqSet, SeqShape, SeqStore, PAGE_TOKENS, SLOT_CAP0};
 use crate::submit_pace::{SubmitPacer, MIN_ROWS};
 use crate::xing_exec::upload_wk_t;
 
@@ -385,6 +385,8 @@ impl DeltaMlaVkExec {
                 conv_bytes: ((c.d_conv - 1) * c.conv_channels() * 4) as u64,
                 state_bytes: (c.state_len() * 4) as u64,
                 kv_page_bytes: vec![kv_page(c); n_mla],
+                kv_rings: Vec::new(),
+                first_cap: SLOT_CAP0,
                 max_ctx,
             },
         )?;

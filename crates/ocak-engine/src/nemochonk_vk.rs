@@ -15,7 +15,7 @@ use rayon::prelude::*;
 use crate::exec::{EngineError, Executor, Out, SlotStep};
 use crate::expert_cache::{copy_experts_first, ExpertCache};
 use crate::nemochonk_exec::{relu2_clamp_scalar, NemoChonkCfg};
-use crate::seq_store::{RowSeq, SeqShape, SeqStore, PAGE_TOKENS};
+use crate::seq_store::{RowSeq, SeqShape, SeqStore, PAGE_TOKENS, SLOT_CAP0};
 
 /// Most rows of one multi-slot step.
 const SLOT_ROWS: usize = 4;
@@ -299,6 +299,8 @@ impl NemoChonkVkExec {
             conv_bytes: ((cfg.ssm_d_conv - 1) * conv_ch * 4) as u64,
             state_bytes: (cfg.ssm_n_group * cfg.ssm_v_dim * cfg.ssm_d_state * 4) as u64,
             kv_page_bytes: vec![ocak_vk::kv_page_words(1, cfg.head_dim) as u64 * 4; cfg.n_mqa_layers()],
+            kv_rings: Vec::new(),
+            first_cap: SLOT_CAP0,
             max_ctx,
         };
         let seq = SeqStore::new(Arc::clone(&ctx), shape)?;

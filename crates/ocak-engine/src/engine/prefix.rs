@@ -133,7 +133,7 @@ fn turn_marker(arch: &str) -> &'static str {
 /// its turn-start or end-of-prompt snapshot). Qwen4 does so only for a request that came from there: see `slot_prefix_enabled`.
 pub(super) fn slot_turn_snap(arch: &str) -> bool {
     crate::nemotron_h_exec::is_nemotron_h(arch)
-        || matches!(arch, "nemochonk" | "dory2" | "zaya1")
+        || matches!(arch, "nemochonk" | "dory2" | "zaya1" | "inkling2_loop")
         || crate::delta_mla_exec::is_delta_mla(arch)
 }
 
@@ -141,6 +141,12 @@ pub(super) fn slot_turn_snap(arch: &str) -> bool {
 /// prompt is a prefix of the next turn's.
 pub(super) fn end_snap_arch(arch: &str) -> bool {
     arch == "inkling2_loop" || arch == "nemochonk"
+}
+
+/// Whether an end-of-prompt snapshot still resumes after `more` tokens: Inkling's sliding-window rings (window + 16 + chunk;
+/// 256 is below every executor's slack) lose the window before it to longer replies.
+pub(super) fn end_snap_holds(arch: &str, more: usize) -> bool {
+    more <= 256 || arch != "inkling2_loop"
 }
 
 pub(super) fn rec_budget_bytes() -> usize {

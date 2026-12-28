@@ -185,8 +185,9 @@ because that is when the machine is in use.
 
 Decided against, or not possible here, with the reason:
 
-- **Xing / Inkling concurrent requests**: separate MoE executors that keep no exportable recurrent state;
-  batching them is a per-executor rewrite, and with experts partly in host memory a batch gains little.
+- **Xing concurrent requests**: a separate MoE executor that keeps no exportable recurrent state;
+  batching it is a rewrite, and with experts partly in host memory a batch gains little (Inkling-2-Mini, which has slots, is
+  7-20% slower in total with 2 to 8 chats on a 12 GB card than one after another; they start within 1-5 s instead of 3-21).
 - **HIP Q8 KV for head sizes that are not a multiple of 32**: the HIP Q8 KV layout is opt-in
   (`OCAK_HIP_Q8_KV=1`, or `OCAK_KV_QUANT` with one of `q8`, `k8v4`, `hk8v4`, `q4`, `hq4`, `hk4v2`) and falls back to FP16 for such heads (checked at load). Supporting them means a
   padded per-head layout in every writer and reader kernel, for models that are rare.

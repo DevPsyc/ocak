@@ -158,7 +158,9 @@ another sequence state, the request waits for a running one to finish. Qwen4 (`q
 same way, but its KV and sparse-indexer caches are per-layer contiguous buffers rather than engine pages, so each
 sequence owns a whole cache set (KV, indexer keys, DeltaNet states, PLE history, token history) that grows on its own
 from 2k tokens; loading and saving a slot swaps buffer handles instead of copying. Nemotron-H, NemoChonk, Dory, ZAYA1,
-GigaChat 4 and Raon-1 batch on Vulkan too. Xing, `deepseek2` and Inkling process one request at a time.
+GigaChat 4, Raon-1, Inkling-2-Mini and Neutrino-2 batch on Vulkan too (`seq_store.rs`: per-sequence buffers, also swapped by handle).
+With experts in host memory Inkling steps its sequences one after another, each through the VRAM expert caches.
+Xing and `deepseek2` process one request at a time.
 
 ## Memory planning for large models
 

@@ -352,6 +352,11 @@ impl DraftHead {
         self.state = row;
     }
 
+    /// The context so far is of another sequence than the next one.
+    pub fn forget(&mut self) {
+        self.end = 0;
+    }
+
     /// Keeps the target's states `x` of `n` tokens as tap `i` (not the last one).
     pub fn tap(&self, rec: &mut Recorder<'_>, i: usize, x: &Buffer, n: u32) {
         let at = (i * self.inject.cap * self.s.n_embd) as u64;

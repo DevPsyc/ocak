@@ -28,13 +28,24 @@ struct InklingRow {
     g_off: u32,
     pos: u32,
     tau: f32,
+    /// Its sequence's keys and values.
+    kv: [vk::Buffer; 2],
+}
+
+/// Whether inkling_attn_split.comp takes this shape, as `Recorder::inkling_attn_slots` needs.
+pub fn inkling_attn_splits(n_head: u32, n_head_kv: u32, hd: u32, n_rel: u32) -> bool {
+    let kv = n_head_kv.max(1);
+    hd == 128 && n_rel <= 16 && n_head.is_multiple_of(kv) && (1..=4).contains(&(n_head / kv))
+}
+
+/// Temperature of the token at `pos`.
+fn inkling_tau(pos: u32, log_alpha: f32, log_floor: f32) -> f32 {
+    1.0 + log_alpha * ((pos as f32 + 1.0) / log_floor).max(1.0).ln()
 }
 
 impl InklingAttn {
-    /// Whether inkling_attn_split.comp takes this shape.
     fn splits(&self, hd: u32) -> bool {
-        let group = self.n_head / self.n_head_kv.max(1);
-        hd == 128 && self.n_rel <= 16 && self.n_head.is_multiple_of(self.n_head_kv) && (1..=4).contains(&group)
+        inkling_attn_splits(self.n_head, self.n_head_kv, hd, self.n_rel)
     }
 
     /// First key, keys per split and splits for the token at `pos`.
@@ -631,12 +642,13 @@ impl<'a> Recorder<'a> {
             s_off: ss.0 + t * ss.1,
             g_off: gs.0 + t * gs.1,
             pos: pos + t,
-            tau: 1.0 + log_alpha * (((pos + t) as f32 + 1.0) / log_floor).max(1.0).ln(),
+            tau: inkling_tau(pos + t, log_alpha, log_floor),
+            kv: [k_cache.buf, v_cache.buf],
         };
         if n_tok <= CONV_LOG && shape.splits(hd) {
             let rows: Vec<InklingRow> = (0..n_tok).map(row).collect();
             if rows.iter().map(|r| shape.part_floats(r.pos)).sum::<u64>() * 4 <= self.ctx.attn_scratch_bytes {
-                self.inkling_attn_rows(&shape, [q, r, sinks, q_clip, r_clip, r_bias, k_cache, v_cache], gate, out, &rows);
+                self.inkling_attn_rows(&shape, [q, r, sinks, q_clip, r_clip, r_bias], gate, out, &rows);
                 return;
             }
         }
@@ -741,12 +753,53 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// `inkling_attn_batch` for a token of each of `seqs` (at most `CONV_LOG`): the buffers of its sequence's keys and values,
+    /// which start with this layer's, and its position. Only for shapes that `inkling_attn_splits` takes.
+    /// `bufs`: q, relative positions, sinks, gate, the clips of q and of the relative positions, and their bias.
+    pub fn inkling_attn_slots(
+        &mut self,
+        bufs: [&Buffer; 7],
+        out: &Buffer,
+        [qs, rs, ss, gs]: [(u32, u32); 4],
+        [n_head, n_head_kv]: [u32; 2],
+        [n_rel, n_extent, n_swa]: [u32; 3],
+        ring: Option<u32>,
+        [qk_clip, rel_clip, log_alpha, log_floor]: [f32; 4],
+        seqs: &[(&Buffer, &Buffer, u32)],
+    ) {
+        assert!(seqs.len() <= CONV_LOG as usize && inkling_attn_splits(n_head, n_head_kv, 128, n_rel));
+        let shape = InklingAttn {
+            n_head,
+            n_head_kv,
+            n_rel,
+            n_extent,
+            n_swa,
+            is_swa: ring.is_some(),
+            cap: ring.unwrap_or(0),
+            kv_slot_off: 0,
+            qk_clip,
+            rel_clip,
+        };
+        let row = |(t, &(k, v, pos)): (u32, &(&Buffer, &Buffer, u32))| InklingRow {
+            q_off: qs.0 + t * qs.1,
+            r_off: rs.0 + t * rs.1,
+            s_off: ss.0 + t * ss.1,
+            g_off: gs.0 + t * gs.1,
+            pos,
+            tau: inkling_tau(pos, log_alpha, log_floor),
+            kv: [k.buf, v.buf],
+        };
+        let rows: Vec<InklingRow> = (0u32..).zip(seqs).map(row).collect();
+        let [q, r, sinks, gate, q_clip, r_clip, r_bias] = bufs;
+        self.inkling_attn_rows(&shape, [q, r, sinks, q_clip, r_clip, r_bias], gate, out, &rows);
+    }
+
     /// Split attention of single tokens whose keys and values are stored: all their partial passes side by side, then a
     /// merge for each. Row `i` of `out` gets the result of `rows[i]`. `bufs`: q, relative positions, sinks, their clips and
-    /// bias, and the caches, as `inkling_attn` takes them. Without a sliding window, tokens that split their keys the same
+    /// bias, as `inkling_attn` takes them. Without a sliding window, tokens of a sequence that split their keys the same
     /// way share a dispatch in which they read each key range side by side: at 45K tokens the reads of one token (1.5 GB
     /// for all layers of Neutrino-2) are limited by VRAM, and the others then find them in the GPU's caches.
-    fn inkling_attn_rows(&mut self, a: &InklingAttn, bufs: [&Buffer; 8], gate: &Buffer, out: &Buffer, rows: &[InklingRow]) {
+    fn inkling_attn_rows(&mut self, a: &InklingAttn, bufs: [&Buffer; 6], gate: &Buffer, out: &Buffer, rows: &[InklingRow]) {
         const HD: u32 = 128;
         let bytes = rows.iter().map(|r| a.part_floats(r.pos)).sum::<u64>() * 4;
         if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
@@ -755,13 +808,13 @@ impl<'a> Recorder<'a> {
         }
         let scratch = self.ctx.attn_scratch;
         let mut parts = Vec::with_capacity(rows.len());
-        let [q, rel, sinks, q_clip, r_clip, r_bias, k, v] = bufs.map(|b| b.buf);
-        let bound = [q, rel, sinks, q_clip, r_clip, r_bias, k, v, scratch];
+        let [q, rel, sinks, q_clip, r_clip, r_bias] = bufs.map(|b| b.buf);
         let mut rest = rows;
         while let Some(r) = rest.first() {
             let part_off = off_u32(self.scratch_cursor / 4);
             let (t_start, chunk, splits) = a.ranges(r.pos);
-            let alike = |o: &&InklingRow| !a.is_swa && a.ranges(o.pos) == (t_start, chunk, splits);
+            let bound = [q, rel, sinks, q_clip, r_clip, r_bias, r.kv[0], r.kv[1], scratch];
+            let alike = |o: &&InklingRow| !a.is_swa && o.kv == r.kv && a.ranges(o.pos) == (t_start, chunk, splits);
             let n = rest.iter().take_while(alike).count().clamp(1, CONV_LOG as usize);
             let part_stride = splits * a.n_head * (HD + 2);
             self.scratch_cursor += n as u64 * part_stride as u64 * 4;
@@ -856,6 +909,7 @@ impl<'a> Recorder<'a> {
             g_off,
             pos,
             tau,
+            kv: [k_cache.buf, v_cache.buf],
         };
         let shape = InklingAttn {
             n_head,
@@ -889,7 +943,7 @@ impl<'a> Recorder<'a> {
                 1,
             );
             self.dep_barrier();
-            let bufs = [q, r, sinks, q_clip, r_clip, r_bias, k_cache, v_cache];
+            let bufs = [q, r, sinks, q_clip, r_clip, r_bias];
             self.inkling_attn_rows(&shape, bufs, gate, out, &[row]);
             return;
         }

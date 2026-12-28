@@ -53,8 +53,8 @@ pub(crate) use prefix::RecSnapCache;
 #[cfg(test)]
 use prefix::{copy_slot_to_host, evaluated_history, parked_lru_index, slot_park_match, vacant_park_id};
 use prefix::{
-    end_snap_arch, park_max, rec_budget_bytes, rec_every_tokens, rec_min_tokens, slot_prefix_enabled, slot_turn_snap, turn_snap_arch,
-    ParkedSeq,
+    end_snap_arch, end_snap_holds, park_max, rec_budget_bytes, rec_every_tokens, rec_min_tokens, slot_prefix_enabled, slot_turn_snap,
+    turn_snap_arch, ParkedSeq,
 };
 #[cfg(test)]
 use slots::invalidate_interleaved;

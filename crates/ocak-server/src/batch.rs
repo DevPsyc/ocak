@@ -113,8 +113,8 @@ impl BatchCoordinator {
         *ALWAYS_SOLO.get_or_init(|| matches!(std::env::var("OCAK_HYBRID_SOLO").as_deref(), Ok("1" | "always")))
     }
 
-    /// Whether a request for `model_id` is queued; `text_only` skips image requests (a hybrid model runs them alone, so
-    /// they gain nothing from a slot).
+    /// Whether a request for `model_id` is queued; `text_only` skips image requests (most hybrid models run them alone,
+    /// so they gain nothing from a slot).
     fn waiting(&self, model_id: &str, text_only: bool) -> bool {
         let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         q.iter()
@@ -149,8 +149,8 @@ impl BatchCoordinator {
                 !done_tx.is_closed()
             }
         };
-        let hybrid = engine.cfg.is_hybrid;
-        let yield_now = || hand_over && self.waiting(model, hybrid);
+        let text_only = !engine.slots_take_images();
+        let yield_now = || hand_over && self.waiting(model, text_only);
         let res = match slot {
             Some(slot) => engine.resume_solo(slot, &greq, on_chunk, &yield_now),
             None => engine.generate_yielding(&greq, on_chunk, &yield_now),
@@ -388,7 +388,8 @@ impl BatchCoordinator {
             }
             // MTP, prompt lookup, DFlash and draft models work on the single-request path: a lone request runs there and
             // moves to a slot as soon as another one arrives.
-            let hybrid = active.engine.cfg.is_hybrid;
+            // Where requests with images wait for the end of the running ones.
+            let text_only = !active.engine.slots_take_images();
             let hand_over = active.engine.can_hand_over() && !Self::always_solo();
             let alone = active.engine.slots_only_when_concurrent(&first_job.greq)
                 && ((hand_over && active.engine.solo_after_overlap()) || !self.recent_overlap())
@@ -570,7 +571,7 @@ impl BatchCoordinator {
                     && pending.is_empty()
                     && live.len() == 1
                     && active.engine.can_resume_solo(&live[0].slot, &live[0].greq)
-                    && !self.waiting(&target_model, hybrid)
+                    && !self.waiting(&target_model, text_only)
                 {
                     if let Some(lj) = live.pop() {
                         let parts = (lj.greq, lj.token_tx, lj.lp_tx, lj.done_tx);

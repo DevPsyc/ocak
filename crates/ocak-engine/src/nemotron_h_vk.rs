@@ -14,7 +14,7 @@ use crate::exec::{EngineError, Executor, Out, SlotStep};
 use crate::expert_cache::ExpertCache;
 use crate::nemochonk_vk::{cpu_latent_experts, upload_experts, upload_f32, upload_weight, WeightBuf};
 use crate::nemotron_h_exec::{routed_experts, NemotronHCfg, NhKind};
-use crate::seq_store::{RowSeq, SeqShape, SeqStore, PAGE_TOKENS};
+use crate::seq_store::{RowSeq, SeqShape, SeqStore, PAGE_TOKENS, SLOT_CAP0};
 
 fn be(e: impl std::fmt::Display) -> EngineError {
     EngineError::Backend(e.to_string())
@@ -213,6 +213,8 @@ impl NemotronHVkExec {
             conv_bytes: ((cfg.ssm_d_conv - 1) * ch * 4) as u64,
             state_bytes: (cfg.ssm_d_inner * cfg.ssm_d_state * 4) as u64,
             kv_page_bytes,
+            kv_rings: Vec::new(),
+            first_cap: SLOT_CAP0,
             max_ctx,
         };
         let seq = SeqStore::new(Arc::clone(&ctx), shape)?;

@@ -68,7 +68,7 @@ async fn load_model(st: &Arc<AppState>, entry: &CatalogEntry) -> Result<(), Stri
 }
 
 pub(crate) async fn ocak_load(State(st): State<Arc<AppState>>, AxPath(id): AxPath<String>) -> Response {
-    let Some(entry) = st.find_model(&id) else {
+    let Some(entry) = st.find_model_exact(&id) else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "model not found" }))).into_response();
     };
     match load_model(&st, &entry).await {
@@ -78,7 +78,7 @@ pub(crate) async fn ocak_load(State(st): State<Arc<AppState>>, AxPath(id): AxPat
 }
 
 pub(crate) async fn ocak_sleep(State(st): State<Arc<AppState>>, AxPath(id): AxPath<String>) -> Response {
-    let Some(entry) = st.find_model(&id) else {
+    let Some(entry) = st.find_model_exact(&id) else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": format!("unknown model '{id}'") }))).into_response();
     };
     st.sleep_model(&entry.id).await;

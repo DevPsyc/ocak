@@ -3,7 +3,7 @@
 //!
 //! `cargo test --release -p ocak-engine --test hostile_models -- --ignored` corrupts it `OCAK_FUZZ_ITERS` times from
 //! `OCAK_FUZZ_SEED` on; the seed is printed before each file, so the last one names a crash.
-use ocak_engine::engine::{BackendKind, EngineOptions, FinishReason, GenRequest, Generated, NativeEngine, ThinkingCfg};
+use ocak_engine::engine::{BackendKind, EngineOptions, FinishReason, GenRequest, GenResult, Generated, NativeEngine, ThinkingCfg};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 #[derive(Clone, Debug)]
@@ -722,13 +722,13 @@ fn lone_dense_request_runs_where_it_can_draft() {
         logprobs: Some(1),
         ..req.clone()
     };
-    assert!(!e.slots_only_when_concurrent(&logprobs), "log-probabilities are not drafted");
+    assert!(e.slots_only_when_concurrent(&logprobs), "log-probabilities are drafted too");
     e.set_prompt_lookup(false);
     assert!(!e.slots_only_when_concurrent(&req), "prompt lookup is off");
 }
 
-/// An MTP head also drafts for JSON mode and with a reasoning limit, but not with log-probabilities. `interval` 1 is a
-/// dense model, 2 one with a recurrent layer.
+/// An MTP head also drafts for JSON mode, with a reasoning limit and with log-probabilities. `interval` 1 is a dense
+/// model, 2 one with a recurrent layer.
 #[test]
 #[ignore = "needs a Vulkan GPU"]
 fn mtp_models_leave_the_slots_to_draft() {
@@ -767,30 +767,46 @@ fn mtp_models_leave_the_slots_to_draft() {
             logprobs: Some(1),
             ..plain.clone()
         };
-        for (what, req, drafted) in [
-            ("plain", plain, true),
-            ("JSON", json, true),
-            ("limit", limit, true),
-            ("log-probabilities", logprobs, false),
-        ] {
+        for (what, req) in [("plain", plain), ("JSON", json), ("limit", limit), ("log-probabilities", logprobs)] {
             let slot = e.open_slot(req.clone()).unwrap();
-            assert_eq!(
-                e.can_resume_solo(&slot, &req),
-                drafted,
-                "{what}, interval {interval}: back from a slot"
-            );
+            assert!(e.can_resume_solo(&slot, &req), "{what}, interval {interval}: back from a slot");
             e.close_slot(slot);
-            let hybrid = interval > 1;
-            assert_eq!(
-                e.slots_only_when_concurrent(&req),
-                drafted || hybrid,
-                "{what}, interval {interval}: start"
-            );
+            assert!(e.slots_only_when_concurrent(&req), "{what}, interval {interval}: start");
         }
     }
 }
 
-/// Drafts save time only: with a JSON grammar or a reasoning limit the reply is the one without them.
+/// The same tokens with the same log-probabilities, up to the rounding of a batched pass.
+fn same_logprobs(a: &GenResult, b: &GenResult, what: &str) {
+    assert_eq!(a.tokens, b.tokens, "{what}");
+    assert_eq!(a.logprobs.len(), b.logprobs.len(), "{what}");
+    assert!(
+        a.logprobs.len() >= a.tokens.len(),
+        "{what}: {} for {} tokens",
+        a.logprobs.len(),
+        a.tokens.len()
+    );
+    for (i, (x, y)) in a.logprobs.iter().zip(&b.logprobs).enumerate() {
+        assert_eq!(x.token, y.token, "{what}, token {i}");
+        assert!(
+            (x.logprob - y.logprob).abs() < 0.01,
+            "{what}, token {i}: {} and {}",
+            x.logprob,
+            y.logprob
+        );
+        for (p, q) in x.top.iter().zip(&y.top) {
+            assert!((p.2 - q.2).abs() < 0.01, "{what}, token {i}: {:?} and {:?}", x.top, y.top);
+        }
+    }
+}
+
+/// `m` of `Model::tiny_mtp` without its head.
+fn without_head(m: Model) -> Model {
+    m.set("qwen35.nextn_predict_layers", Kv::U32(0))
+        .set("qwen35.block_count", Kv::U32(2))
+}
+
+/// Drafts save time only: with a JSON grammar, a reasoning limit or log-probabilities the reply is the one without them.
 #[test]
 #[ignore = "needs a Vulkan GPU"]
 fn drafts_keep_the_grammar_and_the_reasoning_limit() {
@@ -823,7 +839,10 @@ fn drafts_keep_the_grammar_and_the_reasoning_limit() {
     let own = m.set("tokenizer.ggml.mask_token_id", Kv::U32(0));
     let mut own = load(&own.set("nemotron_labs.diffusion.block_length", Kv::U32(8)));
     // With an MTP head: a dense model and one with a recurrent layer.
-    let mut heads = [1, 2].map(|interval| load(&with_json(Model::tiny_mtp(interval))));
+    let mut heads = [1, 2].map(|interval| {
+        let m = || with_json(Model::tiny_mtp(interval));
+        (load(&m()), load(&without_head(m())))
+    });
     let schema = serde_json::json!({
         "type": "object",
         "properties": {"a": {"type": "array", "items": {"type": "integer"}, "minItems": 20, "maxItems": 40}},
@@ -838,7 +857,7 @@ fn drafts_keep_the_grammar_and_the_reasoning_limit() {
         ("JSON after limited reasoning", true, Some(schema), Some(9)),
     ] {
         let (mut drafted, mut accepted, mut own_drafted, mut cut) = (0, 0, 0, 0);
-        let (mut mtp_drafted, mut mtp_accepted) = (0, 0);
+        let (mut mtp_drafted, mut mtp_accepted, mut lp_accepted) = (0, 0, 0);
         for (seed, temperature) in (1..9).flat_map(|s| [(s, 0.0), (s, 0.9)]) {
             let req = GenRequest {
                 prompt: format!(
@@ -870,20 +889,32 @@ fn drafts_keep_the_grammar_and_the_reasoning_limit() {
             let (plain, r, o) = (reply(&mut e, false), reply(&mut e, true), reply(&mut own, false));
             assert_eq!(r.tokens, plain.tokens, "{what}, seed {seed}, temperature {temperature}");
             assert_eq!(o.tokens, plain.tokens, "own drafts: {what}, seed {seed}, temperature {temperature}");
-            for h in &mut heads {
-                // Log-probabilities turn drafts off.
-                let undrafted = GenRequest {
-                    logprobs: Some(1),
-                    ..req.clone()
-                };
-                h.clear_kv();
-                let plain = h.generate(&undrafted, |_, _| true).unwrap();
+            let with_lp = GenRequest {
+                logprobs: Some(2),
+                ..req.clone()
+            };
+            let reply_lp = |e: &mut NativeEngine, lookup| {
+                e.clear_kv();
+                e.set_prompt_lookup(lookup);
+                e.generate(&with_lp, |_, _| true).unwrap()
+            };
+            let at = format!("{what}, seed {seed}, temperature {temperature}");
+            let plain_lp = reply_lp(&mut e, false);
+            assert_eq!(plain_lp.timings.mtp_drafted, 0);
+            same_logprobs(&reply_lp(&mut e, true), &plain_lp, &format!("lookup: {at}"));
+            let o_lp = reply_lp(&mut own, false);
+            same_logprobs(&o_lp, &plain_lp, &format!("own drafts: {at}"));
+            lp_accepted += o_lp.timings.mtp_accepted;
+            for (h, headless) in &mut heads {
+                let plain = reply_lp(headless, false);
                 assert_eq!(plain.timings.mtp_drafted, 0);
-                h.clear_kv();
-                let r = h.generate(&req, |_, _| true).unwrap();
-                assert_eq!(r.tokens, plain.tokens, "MTP head: {what}, seed {seed}, temperature {temperature}");
+                let r = reply(h, false);
+                assert_eq!(r.tokens, plain.tokens, "MTP head: {at}");
                 mtp_drafted += r.timings.mtp_drafted;
                 mtp_accepted += r.timings.mtp_accepted;
+                let r = reply_lp(h, false);
+                same_logprobs(&r, &plain, &format!("MTP head: {at}"));
+                lp_accepted += r.timings.mtp_accepted;
             }
             own_drafted += o.timings.mtp_drafted;
             drafted += r.timings.mtp_drafted;
@@ -898,6 +929,7 @@ fn drafts_keep_the_grammar_and_the_reasoning_limit() {
             mtp_accepted > 0,
             "{what}: {mtp_accepted} of {mtp_drafted} drafts of the MTP heads kept"
         );
+        assert!(lp_accepted > 0, "{what}: no drafts kept with log-probabilities");
         assert!(limit.is_none() || cut > 0, "{what}: no reply reached it");
         eprintln!("{what}: {accepted} of {drafted} drafts kept, {own_drafted} own drafts, {mtp_accepted} of {mtp_drafted} MTP drafts kept, reasoning cut {cut} times");
     }
@@ -917,18 +949,21 @@ fn qwen35_reads_images() {
         if let Kv::Ints(t) = &mut m.kv.iter_mut().find(|(k, _)| k == "tokenizer.ggml.token_type").unwrap().1 {
             t[62] = 4;
         }
-        let p = std::env::temp_dir().join(format!("ocak-vl-{interval}-{}.gguf", std::process::id()));
-        std::fs::write(&p, m.bytes()).unwrap();
-        let load = |backend| {
+        let load = |m: &Model, backend| {
+            let p = std::env::temp_dir().join(format!("ocak-vl-{interval}-{}.gguf", std::process::id()));
+            std::fs::write(&p, m.bytes()).unwrap();
             let opts = EngineOptions {
                 backend,
                 max_ctx: 128,
                 kv_pages: 16,
             };
-            NativeEngine::load(&p, opts).unwrap()
+            let e = NativeEngine::load(&p, opts).unwrap();
+            std::fs::remove_file(&p).ok();
+            e
         };
-        let (mut gpu, mut cpu) = (load(BackendKind::Vulkan), load(BackendKind::CpuAvx2));
-        std::fs::remove_file(&p).ok();
+        let (mut gpu, mut cpu) = (load(&m, BackendKind::Vulkan), load(&m, BackendKind::CpuAvx2));
+        let mut headless = load(&without_head(m), BackendKind::Vulkan);
+        headless.set_prompt_lookup(false);
         let picture = |seed| {
             let mut rng = Rng(seed);
             let rows = (0..12)
@@ -957,9 +992,15 @@ fn qwen35_reads_images() {
         let (mut drafted, mut first) = (0, Vec::new());
         for seed in 1..6 {
             let (plain, r, c) = (
-                ask(&mut gpu, seed, Some(1)),
+                ask(&mut headless, seed, Some(1)),
                 ask(&mut gpu, seed, None),
                 ask(&mut cpu, seed, Some(1)),
+            );
+            assert_eq!(plain.timings.mtp_drafted, 0);
+            same_logprobs(
+                &ask(&mut gpu, seed, Some(1)),
+                &plain,
+                &format!("interval {interval}, picture {seed}"),
             );
             assert_eq!(
                 r.tokens, plain.tokens,

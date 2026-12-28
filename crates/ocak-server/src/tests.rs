@@ -757,7 +757,7 @@ async fn openai_logprobs() {
         assert!(vals.windows(2).all(|w| w[0] >= w[1]), "top_logprobs sorted: {vals:?}");
         assert!((lp - vals[0]).abs() < 1e-4, "greedy picks the most likely token: {t}");
     }
-    // Greedy output is the same with and without logprobs (speculation is off for the former only).
+    // Greedy output is the same with and without logprobs (drafts are verified with full logits for the former).
     let (_, plain) = call(&app, "POST", "/v1/chat/completions", Some(body(json!({})))).await;
     let jp: Value = serde_json::from_str(&plain).unwrap();
     assert_eq!(jp["choices"][0]["message"]["content"], j["choices"][0]["message"]["content"]);

@@ -896,18 +896,12 @@ impl NativeEngine {
 
     /// Only Qwen4 text slots can use the native drafter.
     pub(super) fn slot_mtp_ok(&self, req: &GenRequest) -> bool {
-        self.native_mtp
-            && self.verify_cap >= 1
-            && self.cfg.arch == "qwen4exp"
-            && req.images.is_empty()
-            && slot_mtp_enabled()
-            && req.logprobs.is_none()
+        self.native_mtp && self.verify_cap >= 1 && self.cfg.arch == "qwen4exp" && req.images.is_empty() && slot_mtp_enabled()
     }
 
     /// One multi-slot decode step with native MTP (Qwen4): the slot drafts 1..3 tokens through the shared MTP
     /// head (its own per-slot drafter KV/indexer caches and hidden state), verifies them in one batched pass on
     /// the slot's own recurrent state, accepts the greedy/sampled prefix and rolls the recurrent state back.
-    /// With log-probabilities it falls back to a plain single-token step.
     fn step_slot_mtp<F>(&mut self, s: &mut ActiveSlot, i: usize, on_token: &mut F) -> Result<(), EngineError>
     where
         F: FnMut(usize, u32, &str) -> bool,
@@ -916,8 +910,7 @@ impl NativeEngine {
             return self.forward_one_slot(s);
         };
         let pos = s.tokens.len() - 1;
-        let mtp_ready = s.mtp_ok && s.lp_k.is_none();
-        if !mtp_ready || s.mtp_h.is_empty() {
+        if !s.mtp_ok || s.mtp_h.is_empty() {
             return self.forward_one_slot(s);
         }
         let want_nd = self.verify_cap.min(3);
@@ -972,6 +965,7 @@ impl NativeEngine {
                         && p.presence_penalty == 0.0
                         && p.frequency_penalty == 0.0
                         && s.json_g.is_none()
+                        && s.lp_k.is_none()
                 };
                 let mut vrows: Option<Vec<u32>> = None;
                 let mut lsrows: Option<Vec<Vec<f32>>> = None;
@@ -995,6 +989,10 @@ impl NativeEngine {
                     // The token after row `k`: forced by the reasoning limit, or chosen from the (JSON-masked) row.
                     let mut choose = |tok: &Tokenizer, s: &mut ActiveSlot, k: usize| {
                         let mut row = lsrows.as_mut().map(|l| &mut l[k]);
+                        if let (Some(_), Some(l)) = (s.lp_k, &row) {
+                            // Raw logits of the token that comes next, kept for the next step if it is not a draft.
+                            s.logits.copy_from_slice(l);
+                        }
                         let forced = constrain(tok, &mut s.think_gov, &mut s.json_g, row.as_deref_mut());
                         forced.unwrap_or_else(|| match (&vrows, row) {
                             (Some(v), _) => v[k],
@@ -1008,6 +1006,9 @@ impl NativeEngine {
                     let mut early = false;
                     while acc < nd && chosen == drafts[acc] {
                         let dt = drafts[acc];
+                        if let Some(k) = s.lp_k {
+                            s.logprobs.push(token_logprob(&self.tokenizer, &s.logits, dt, k));
+                        }
                         if self.tokenizer.is_eog(dt) {
                             self.exec.restore_recurrent_to(acc)?;
                             s.finish_eog(i, on_token);

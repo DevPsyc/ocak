@@ -164,10 +164,9 @@ impl NativeEngine {
         self.can_hand_over() && !(self.cfg.arch == "qwen4exp" && slot_prefix_enabled())
     }
 
-    /// Whether the single-request path drafts with the model's MTP head for `req`.
-    fn solo_mtp_ok(&self, req: &GenRequest) -> bool {
+    /// Whether the single-request path drafts with the model's MTP head.
+    fn solo_mtp_ok(&self) -> bool {
         self.has_mtp()
-            && req.logprobs.is_none()
             // Sampled decoding is lossless too: the next token is sampled from the target model's
             // own logits and the draft is accepted only if it equals that sample.
             && std::env::var("OCAK_DISABLE_MTP").is_err()
@@ -181,12 +180,11 @@ impl NativeEngine {
             && !self.native_mtp
             && !self.hybrid_pending
             && (self.cfg.is_hybrid || !self.has_dflash())
-            && (self.solo_mtp_ok(req) || self.draft.is_some() || self.prompt_lookup || self.exec.self_drafts() > 0)
+            && (self.solo_mtp_ok() || self.draft.is_some() || self.prompt_lookup || self.exec.self_drafts() > 0)
             && self.verify_cap > 0
             && !slot.done
             && slot.pager_epoch == self.pager_epoch
             && slot.cache_keys.is_empty()
-            && req.logprobs.is_none()
             && req.images.is_empty()
     }
 
@@ -215,7 +213,7 @@ impl NativeEngine {
             self.swa_solo = Some(l);
             self.exec.set_swa_lease(l);
         }
-        let use_mtp = self.solo_mtp_ok(req);
+        let use_mtp = self.solo_mtp_ok();
         // The drafter still holds the rows from before the hand-over; the tokens since then are missing in its context.
         let mtp_pos = slot.solo_mtp_pos.unwrap_or_else(|| {
             if let Some(m) = &mut self.mtp {
@@ -403,7 +401,7 @@ impl NativeEngine {
             return Err(e);
         }
 
-        let use_mtp = self.solo_mtp_ok(req);
+        let use_mtp = self.solo_mtp_ok();
         if let Some(m) = &mut self.mtp {
             m.reset();
         }
@@ -542,13 +540,7 @@ impl NativeEngine {
             let feat_dim = df.target_layers().len() * self.cfg.n_embd;
             let n_tapped = taps.len().checked_div(feat_dim).unwrap_or(0);
             let prefix_ok = df.try_reuse_prefix(&tokens[..cache_n]);
-            if !has_images
-                // Drafted tokens have no log-probabilities.
-                && req.logprobs.is_none()
-                && self.verify_cap > 0
-                && prefix_ok
-                && n_tapped > 0
-            {
+            if !has_images && self.verify_cap > 0 && prefix_ok && n_tapped > 0 {
                 let pos0 = prompt_len.saturating_sub(n_tapped);
                 match df.inject(&taps, &tokens[pos0..pos0 + n_tapped], pos0, n_tapped) {
                     Ok(()) => true,
@@ -734,12 +726,13 @@ impl NativeEngine {
         } else {
             1
         };
-        // MTP verification may use device-side argmax when sampling is plain greedy.
+        // MTP verification may use device-side argmax when sampling is plain greedy. Log-probabilities need the logits.
         let verify_greedy = req.sampler.temperature <= 0.0
             && (req.sampler.repeat_penalty - 1.0).abs() < 1e-6
             && req.sampler.presence_penalty == 0.0
             && req.sampler.frequency_penalty == 0.0
-            && json_g.is_none();
+            && json_g.is_none()
+            && req.logprobs.is_none();
         let (mut ms_draft, mut ms_v2, mut ms_rej) = (0.0f64, 0.0f64, 0.0f64);
         // Prompt-lookup drafting for models without an MTP drafter: propose the tokens that
         // followed the most recent earlier occurrence of the current n-gram, verified by the same
@@ -747,7 +740,6 @@ impl NativeEngine {
         let use_draft = self.draft.is_some();
         let mut use_lookup = self.mtp.is_none()
             && !self.native_mtp
-            && req.logprobs.is_none()
             && (self.prompt_lookup || use_draft || use_dflash || self.exec.self_drafts() > 0)
             && self.verify_cap > 0;
         let mut use_self = self.exec.self_drafts() > 0;
@@ -757,7 +749,9 @@ impl NativeEngine {
             .any(|k| std::env::var(k).is_ok_and(|v| v == "always"));
         let lookup_cap = self.draft_cap.min(self.verify_cap);
         let (mut lk_miss, mut lk_cool) = (0u32, 0u32);
-        self.lookup_gate.new_turn();
+        // Verify passes that return full logits cost more, which should not hold back drafts of other requests.
+        let lg = usize::from(req.logprobs.is_some());
+        self.lookup_gates[lg].new_turn();
         self.self_gate.new_turn();
         let mut lk_k = LOOKUP_MAX_DRAFTS.min(lookup_cap).max(1);
         let (mut lk_total_drafted, mut lk_total_accepted) = (0usize, 0usize);
@@ -944,7 +938,7 @@ impl NativeEngine {
             let mut pre_draft: Option<u32> = None;
             // The head finds its first draft unlikely: a plain step.
             let mut unsure = false;
-            let t_step = Instant::now();
+            let mut t_step = Instant::now();
             // Drafting with DFlash only while it is faster than going without (`DraftGate`).
             #[cfg(feature = "vulkan")]
             let dflash_wants = use_dflash && self.dflash.as_ref().is_some_and(|d| d.gate.draft_now());
@@ -954,7 +948,7 @@ impl NativeEngine {
             let copies = use_dflash || (use_self && self.exec.copies_beside_self_drafts());
             let copying = copies && use_lookup && self.prompt_lookup && lk_cool == 0 && {
                 let len = lookup_draft(&tokens, 1).1;
-                len >= COPY_MATCH && self.lookup_gate.worth(len)
+                len >= COPY_MATCH && self.lookup_gates[lg].worth(len)
             };
             let dflash_now = dflash_wants && !copying;
             let self_now = use_self && !copying && (self_always || self.self_gate.draft_now());
@@ -1035,7 +1029,7 @@ impl NativeEngine {
                         drafts = match self.draft.as_mut() {
                             Some(d) => d.draft_tokens(&tokens, k),
                             None => match lookup_draft(&tokens, k) {
-                                (d, len) if self.lookup_gate.worth(len) => d,
+                                (d, len) if self.lookup_gates[lg].worth(len) => d,
                                 _ => Vec::new(),
                             },
                         };
@@ -1106,6 +1100,10 @@ impl NativeEngine {
                                     (tok, tok == drafts[i])
                                 }
                             };
+                            if req.logprobs.is_some() {
+                                // Raw logits of the token that comes next, kept for the main loop if it is not a draft.
+                                logits_buf.copy_from_slice(&ls[0]);
+                            }
                             let forced = constrain(&self.tokenizer, &mut think_gov, &mut json_g, ls.first_mut());
                             let (mut chosen, mut accepted) = pick(&mut ls, 0, &mut sampler, forced);
                             while acc < nd && accepted {
@@ -1115,6 +1113,12 @@ impl NativeEngine {
                                 let dt = drafts[acc];
                                 mtp_accepted += 1;
                                 eval_len = pos + 2 + acc;
+                                if let Some(k) = req.logprobs {
+                                    let t = Instant::now();
+                                    lp_out.push(token_logprob(&self.tokenizer, &logits_buf, dt, k));
+                                    // Plain steps are timed without this work too, or the gates would find drafts too slow.
+                                    t_step += t.elapsed();
+                                }
                                 if self.tokenizer.is_eog(dt) {
                                     // The verify ran the EOG (row acc + 1) but it is not kept: back to row acc.
                                     linear_dirty |= !self.rollback_verify(acc);
@@ -1186,6 +1190,9 @@ impl NativeEngine {
                                 }
                                 acc += 1;
                                 if acc < nd {
+                                    if req.logprobs.is_some() {
+                                        logits_buf.copy_from_slice(&ls[acc]);
+                                    }
                                     let forced = constrain(&self.tokenizer, &mut think_gov, &mut json_g, ls.get_mut(acc));
                                     (chosen, accepted) = pick(&mut ls, acc, &mut sampler, forced);
                                 }
@@ -1274,7 +1281,7 @@ impl NativeEngine {
                             }
                             hidden_buf = hs[acc].clone();
                             if lookup_now && !drafter_now && !use_draft {
-                                self.lookup_gate.drafted_step(t_step.elapsed().as_secs_f64(), acc + 1);
+                                self.lookup_gates[lg].drafted_step(t_step.elapsed().as_secs_f64(), acc + 1);
                             }
                             continue;
                         }
@@ -1406,12 +1413,18 @@ impl NativeEngine {
                     match self.exec.forward_verify2([next_tok, dt], pos, &pages) {
                         Ok(Some(([mut l0, l1], [h0, h1]))) => {
                             ms_v2 += t2.elapsed().as_secs_f64() * 1000.0;
+                            if req.logprobs.is_some() {
+                                logits_buf.copy_from_slice(&l0);
+                            }
                             let forced = constrain(&self.tokenizer, &mut think_gov, &mut json_g, Some(&mut l0));
                             let v1 = forced.unwrap_or_else(|| sampler.sample(&mut l0));
                             if v1 == dt {
                                 // ACCEPTED! Emit draft token immediately and carry forward (l1, h1)!
                                 mtp_accepted += 1;
                                 eval_len = pos + 2;
+                                if let Some(k) = req.logprobs {
+                                    lp_out.push(token_logprob(&self.tokenizer, &logits_buf, dt, k));
+                                }
                                 if self.tokenizer.is_eog(dt) {
                                     linear_dirty |= !self.rollback_verify(0);
                                     finish = FinishReason::Stop;
@@ -1507,7 +1520,7 @@ impl NativeEngine {
                 })? {
                     eval_len = pos + 1;
                     forced_tok = Some(tok);
-                    self.lookup_gate.plain_step(t_step.elapsed().as_secs_f64());
+                    self.lookup_gates[lg].plain_step(t_step.elapsed().as_secs_f64());
                     if self_now {
                         // The model was not sure of any draft.
                         self.self_gate.drafted_step(t_step.elapsed().as_secs_f64(), 1);
@@ -1535,7 +1548,7 @@ impl NativeEngine {
             }
             eval_len = pos + 1;
             logits_buf.copy_from_slice(self.exec.logits());
-            self.lookup_gate.plain_step(t_step.elapsed().as_secs_f64());
+            self.lookup_gates[lg].plain_step(t_step.elapsed().as_secs_f64());
             if self_now {
                 // The model was not sure of any draft.
                 self.self_gate.drafted_step(t_step.elapsed().as_secs_f64(), 1);

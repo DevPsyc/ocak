@@ -1217,6 +1217,10 @@ fn hand_over_to_slot_matches_uninterrupted_run() {
         let cases = [
             mk(&list, 0.0, &[]),
             mk(&list, 0.8, &[]),
+            GenRequest {
+                logprobs: Some(2),
+                ..mk(&list, 0.0, &[])
+            },
             mk("def fibonacci(n):\n    \"\"\"Return the n-th number.\"\"\"\n", 0.0, &["return"]),
         ];
         for (c, req) in cases.iter().enumerate() {
@@ -1253,6 +1257,8 @@ fn hand_over_to_slot_matches_uninterrupted_run() {
                 };
                 let at = format!("{model}, case {c}, after {after}");
                 assert_eq!(got.tokens, want.tokens, "tokens: {at}");
+                let ids = |r: &super::GenResult| r.logprobs.iter().map(|l| l.token).collect::<Vec<_>>();
+                assert_eq!(ids(&got), ids(&want), "log-probabilities: {at}");
                 assert_eq!(got.text, want.text, "text: {at}");
                 assert_eq!(*streamed.borrow(), want.text, "streamed: {at}");
                 assert_eq!(got.finish_reason, want.finish_reason, "finish: {at}");
@@ -1298,6 +1304,11 @@ fn hand_over_to_slot_matches_uninterrupted_run() {
             };
             assert_eq!(got.tokens, want.tokens, "{model}: tokens after going back and forth");
             assert_eq!(got.text, want.text, "{model}: text after going back and forth");
+            assert_eq!(
+                got.logprobs.len(),
+                want.logprobs.len(),
+                "{model}: log-probabilities after going back and forth"
+            );
             assert_eq!(*streamed.borrow(), want.text, "{model}: streamed text after going back and forth");
         }
         eprintln!("{model}: {back} returns to the single-request path");

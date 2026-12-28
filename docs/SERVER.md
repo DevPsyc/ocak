@@ -263,7 +263,7 @@ By default `ocakd` listens on `127.0.0.1` and only accepts requests whose `Host`
 loopback address (protection against DNS rebinding); cross-origin browser requests are refused.
 
 - `--api-key KEY` (or `OCAK_API_KEY`) requires `Authorization: Bearer KEY` or `x-api-key: KEY` on
-  `/v1/*` and `/metrics`.
+  every route except the web page (`/`, `/ui`) and `/health`.
 - Binding a non-loopback address (`--host 0.0.0.0`) or setting `OCAK_ALLOW_REMOTE_HOST=1`
   accepts other `Host` headers. Use an API key when the server is reachable from other machines.
 

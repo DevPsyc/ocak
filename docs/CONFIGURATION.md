@@ -16,7 +16,7 @@
 | `--vision-max-tokens N` | 512 | Most decoder tokens one image may take (Gemma 4: at least 70; Gemma 3 and Gemma 4 12B+ at most 256). Also `OCAK_VISION_MAX_TOKENS`. |
 | `--kv-pages N` | twice the context (`1× + 16` on `<= 16 GiB` APUs) | Number of 16-token KV pages (shared by the prefix cache and concurrent requests). On AMD APUs with `<= 16 GiB` of RAM, `ocakd` defaults to one context window plus 16 pages instead of two. Also `OCAK_KV_PAGES`. |
 | `--backend vk\|hip\|cpu` | `vk` | GPU backend: Vulkan, HIP (needs the ROCm runtime at run time), or the CPU fallback. |
-| `--api-key KEY` | — | Require this key on `/v1/*` and `/metrics`. Also `OCAK_API_KEY`. |
+| `--api-key KEY` | — | Require this key on every route except the web page (`/`, `/ui`) and `/health`. Also `OCAK_API_KEY`. |
 
 Logging uses `RUST_LOG` (e.g. `RUST_LOG=info`).
 

@@ -86,6 +86,18 @@ async fn loopback_security_middleware_enforces_host_and_auth() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+
+    // So does every other route, whatever its prefix; only the web page and the liveness check are open.
+    for (method, uri, want) in [
+        ("POST", "/rerank", StatusCode::UNAUTHORIZED),
+        ("POST", "/v2/rerank", StatusCode::UNAUTHORIZED),
+        ("GET", "/v1/models", StatusCode::UNAUTHORIZED),
+        ("GET", "/", StatusCode::OK),
+        ("GET", "/ui", StatusCode::OK),
+        ("GET", "/health", StatusCode::OK),
+    ] {
+        assert_eq!(call(&app, method, uri, None).await.0, want, "{method} {uri}");
+    }
 }
 
 use axum::body::Body;

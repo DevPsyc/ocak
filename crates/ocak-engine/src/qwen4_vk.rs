@@ -9,6 +9,16 @@ use ocak_gguf::GgufFile;
 use ocak_vk::{Buffer, VkContext, WType};
 use std::sync::Arc;
 
+/// `(OCAK_CACHE_ROUTE_BIAS, OCAK_MISS_SKIP_THRESH)`, 0 = off: see `moe_topk_softmax_cecar_batch`.
+fn cache_routing() -> (f32, f32) {
+    static V: std::sync::OnceLock<(f32, f32)> = std::sync::OnceLock::new();
+    let read = |name| {
+        let v = std::env::var(name).ok().and_then(|v| v.parse::<f32>().ok());
+        v.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0)
+    };
+    *V.get_or_init(|| (read("OCAK_CACHE_ROUTE_BIAS"), read("OCAK_MISS_SKIP_THRESH")))
+}
+
 /// Records with deferred barriers (OCAK_QWEN4_DEFER=0 turns them off): a dispatch is followed by a barrier only where
 /// the recording asks for one, so independent work in one phase (the down experts' cache fill next to the gate/up
 /// matvecs, the shared expert next to the routed ones, q/k/v and the router) can overlap on the GPU.
@@ -3175,19 +3185,12 @@ impl Qwen4VkExec {
             rec.swiglu(&b.sh_g, 0, &b.sh_u, 0, &b.sh_mid, 0, bt * l.gate_sh.m);
         }
         let grouped = !multi && Self::grouped_for(e, bt);
-        let cache_bias = std::env::var("OCAK_CACHE_ROUTE_BIAS")
-            .ok()
-            .and_then(|v| v.parse::<f32>().ok())
-            .filter(|&v| v.is_finite() && v >= 0.0)
-            .unwrap_or(0.0);
-        let miss_skip = std::env::var("OCAK_MISS_SKIP_THRESH")
-            .ok()
-            .and_then(|v| v.parse::<f32>().ok())
-            .filter(|&v| v.is_finite() && v > 0.0)
-            .unwrap_or(0.0);
+        let (cache_bias, miss_skip) = cache_routing();
         if (cache_bias > 0.0 || miss_skip > 0.0) && !grouped {
             if let Some(c) = &e.cache {
-                rec.moe_topk_softmax_cecar_batch(&b.router, &b.top_ids, &b.top_w, n_exp, n_used, 1.0, &c.state, cache_bias, miss_skip, bt);
+                rec.moe_topk_softmax_cecar_batch(
+                    &b.router, &b.top_ids, &b.top_w, n_exp, n_used, 1.0, &c.state, cache_bias, miss_skip, bt,
+                );
             } else {
                 rec.moe_topk_softmax_batch(&b.router, &b.top_ids, &b.top_w, n_exp, n_used, 1.0, None, bt);
             }

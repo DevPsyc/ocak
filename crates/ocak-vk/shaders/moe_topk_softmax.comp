@@ -7,7 +7,9 @@
 // One workgroup per token, one thread per expert (n_exp <= 256): O(n_used) subgroup-max selection
 // with exact tie-breaking (lowest index wins, NaN ranks last); iteration 0 yields global max.
 // Uses 2-slot ping-pong shared reduction (1 barrier per selected expert instead of 2), active_sg
-// bound, and computes exp(mv - max) during selection so only n_used + 1 barriers total are needed.
+// bound: n_used + 2 barriers in all.
+// use_escale == 2: binding 3 holds an expert cache's state (see moe_cache_resolve.comp) instead of output scales, and the
+// selection favours resident experts (cache_bias) or drops light ones that are not resident (miss_skip).
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer Logits { float logits[]; };
 layout(set = 0, binding = 1) writeonly buffer Ids { uint ids[]; };
@@ -44,7 +46,6 @@ void main() {
         }
     }
     uint active_sg = min(gl_NumSubgroups, (pc.n_exp + gl_SubgroupSize - 1u) / gl_SubgroupSize);
-    float max0 = 0.0;
     for (uint k = 0u; k < pc.n_used; k++) {
         uint pp = k & 1u;
         float cur = alive ? v : -3.402823466e38;
@@ -75,9 +76,6 @@ void main() {
             sel_p[k] = orig_v;
             alive = false;
         }
-        if (e == 0u) {
-            ids[out_off + k] = mi;
-        }
     }
     barrier();
     if (e < pc.n_used) {
@@ -87,17 +85,15 @@ void main() {
         }
         float wsum = 0.0;
         for (uint k = 0u; k < pc.n_used; k++) wsum += exp(sel_p[k] - m0);
-        float w_raw = exp(sel_p[e] - m0) / (wsum + 1e-20);
+        float w_raw = exp(sel_p[e] - m0);
         uint id = sel_id[e];
         // CASE: skip low-contribution cold experts (rank >= min_keep, not cached, weight < miss_skip).
         // Redirect skipped id to sel_id[0] with weight 0.0 so moe_cache_resolve copies 0 bytes over PCIe.
         uint min_keep = max(4u, pc.n_used / 2u);
         bool skip_cold = cecar && pc.miss_skip > 0.0 && e >= min_keep
-            && floatBitsToUint(escale[1u + id]) == 0u && w_raw < pc.miss_skip;
+            && floatBitsToUint(escale[1u + id]) == 0u && w_raw < pc.miss_skip * wsum;
         sel_w[e] = skip_cold ? 0.0 : w_raw;
-        if (skip_cold) {
-            ids[out_off + e] = sel_id[0];
-        }
+        ids[out_off + e] = skip_cold ? sel_id[0] : id;
     }
     barrier();
     if (e < pc.n_used) {

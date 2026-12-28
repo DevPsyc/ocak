@@ -1747,3 +1747,46 @@ async fn invalid_json_schema_is_rejected_before_model_loading() {
     assert_ne!(status, StatusCode::BAD_REQUEST, "{body}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn forced_tool_choice_needs_a_declared_tool() {
+    let dir = std::env::temp_dir().join(format!("ocak-tool-choice-empty-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf(&dir.join("tiny.gguf"));
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    }));
+    let openai = json!({
+        "model": "tiny",
+        "max_tokens": 1,
+        "messages": [{"role": "user", "content": "hi"}],
+        "tool_choice": "required"
+    });
+    let (st, body) = call(&app, "POST", "/v1/chat/completions", Some(openai.clone())).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("at least one tool"), "{body}");
+    let anthropic = json!({
+        "model": "tiny",
+        "max_tokens": 1,
+        "messages": [{"role": "user", "content": "hi"}],
+        "tool_choice": {"type": "any"}
+    });
+    for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+        let (st, body) = call(&app, "POST", path, Some(anthropic.clone())).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{path}: {body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["error"]["type"], "invalid_request_error", "{path}: {body}");
+        assert!(
+            v["error"]["message"].as_str().unwrap().contains("at least one tool"),
+            "{path}: {body}"
+        );
+    }
+    // Auto without tools is still allowed (the fake model then fails to load on its own path).
+    let mut auto = openai;
+    auto["tool_choice"] = json!("auto");
+    let (st, body) = call(&app, "POST", "/v1/chat/completions", Some(auto)).await;
+    assert_ne!(st, StatusCode::BAD_REQUEST, "{body}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

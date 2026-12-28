@@ -93,6 +93,8 @@ async fn loopback_security_middleware_enforces_host_and_auth() {
         ("POST", "/v2/rerank", StatusCode::UNAUTHORIZED),
         ("GET", "/v1/models", StatusCode::UNAUTHORIZED),
         ("GET", "/models", StatusCode::UNAUTHORIZED),
+        ("POST", "/models/load", StatusCode::UNAUTHORIZED),
+        ("POST", "/models/unload", StatusCode::UNAUTHORIZED),
         ("GET", "/", StatusCode::OK),
         ("GET", "/ui", StatusCode::OK),
         ("GET", "/health", StatusCode::OK),
@@ -1115,11 +1117,30 @@ async fn router_model_routes_as_in_llama_cpp() {
         assert_eq!(models.len(), 2, "a projector is not a model");
         models.iter().find(|m| m["id"] == "beta-Q4").unwrap()["status"]["value"].clone()
     };
+    let post = async |op: &str, model: &str| {
+        let (st, body) = call(&app, "POST", &format!("/models/{op}"), Some(json!({ "model": model }))).await;
+        (st.as_u16(), body)
+    };
+    // Only a whole id or alias names a model here: not a part, another case, a projector or nothing.
+    for name in ["beta", "BETA-Q4", "mmproj-beta", ""] {
+        assert_eq!(post("load", name).await.0, 404, "{name}");
+        assert_eq!(post("unload", name).await.0, 400, "{name}");
+    }
+    assert_eq!(status().await, "unloaded");
+    let (st, body) = post("unload", "beta-Q4").await;
+    assert!(st == 400 && body.contains("not running"), "{body}");
+    // The file has no weights: the reason comes back, and the model is not left loading.
+    let (st, body) = post("load", "tiny").await;
+    assert!(st == 500 && body.contains("\"message\""), "{body}");
     assert_eq!(status().await, "unloaded");
     set(ModelResidencyState::Loading).await;
     assert_eq!(status().await, "loading");
     set(ModelResidencyState::ActiveGpu).await;
     assert_eq!(status().await, "loaded");
+    let (st, body) = post("load", "beta-Q4").await;
+    assert!(st == 400 && body.contains("already running"), "{body}");
+    assert_eq!(post("unload", "tiny").await, (200, "{\"success\":true}".into()));
+    assert_eq!(status().await, "unloaded");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

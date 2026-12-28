@@ -20,6 +20,8 @@ All options and environment variables are listed in [CONFIGURATION.md](CONFIGURA
 | :--- | :--- | :--- |
 | `GET` | `/v1/models` | Models found in the models directory; `aliases` are the other names from the [preset file](CONFIGURATION.md#aliases); `ocak.max_ctx` is the context the resident model is actually served with (clamped to free VRAM at load), `null` for the others; `ocak.modalities` lists the inputs it takes (`text`, `image`, `audio`; `speech` for a text-to-speech model, `embedding` and `rerank` for text encoders, `decisions` for decision models) |
 | `GET` | `/models` | The same list, at the path of llama.cpp's router. `status.value` is `unloaded`, `loading` or `loaded` |
+| `POST` | `/models/load` | `{"model": NAME}`: load a model, as in llama.cpp's router. Takes the exact id or an alias. Answers `{"success": true}` once the model is loaded (llama.cpp answers at once), 404 for an unknown model, 400 if it is already loaded |
+| `POST` | `/models/unload` | `{"model": NAME}`: unload a model and release the GPU, after a reply that is still being written. 400 if it is unknown or not loaded |
 | `POST` | `/v1/chat/completions` | OpenAI chat (streaming, tools, JSON mode, reasoning) |
 | `POST` | `/v1/completions` | OpenAI legacy completions (raw prompt, streaming) |
 | `POST` | `/v1/embeddings` | L2-normalised embeddings, pooled as the model file says (Qwen3-Embedding: the last token; chat models: the mean over the text). Up to 256 texts, each cut to the model's context; `dimensions` and `encoding_format` (`float`, `base64`) work as in the OpenAI API |

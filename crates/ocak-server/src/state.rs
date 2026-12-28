@@ -677,6 +677,12 @@ impl AppState {
             .cloned()
     }
 
+    /// Like `find_model`, but only by the exact id or an alias: a part of a name must not load or unload a model.
+    pub(crate) fn find_model_exact(&self, name: &str) -> Option<CatalogEntry> {
+        self.find_model(name)
+            .filter(|e| !e.is_mmproj && (e.id == name || self.preset_aliases(e).contains(name)))
+    }
+
     /// Puts `id` to warm sleep. Serialized with model loads; callers already holding `load_lock`
     /// (the `ensure_*` paths) use `sleep_model_locked` instead.
     pub async fn sleep_model(&self, id: &str) {

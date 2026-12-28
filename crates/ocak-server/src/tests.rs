@@ -1781,6 +1781,41 @@ async fn invalid_json_schema_is_rejected_before_model_loading() {
 }
 
 #[tokio::test]
+async fn invalid_response_format_is_rejected_before_model_loading() {
+    let dir = std::env::temp_dir().join(format!("ocak-chat-response-format-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf(&dir.join("tiny.gguf"));
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    }));
+    let send = |response_format: Value| {
+        let app = app.clone();
+        async move {
+            let body = json!({
+                "model": "tiny",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 1,
+                "response_format": response_format,
+            });
+            call(&app, "POST", "/v1/chat/completions", Some(body)).await
+        }
+    };
+    for response_format in [json!("json_object"), json!({ "type": "xml" }), json!({})] {
+        let (status, body) = send(response_format.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response_format}: {body}");
+        assert!(body.contains("response_format.type"), "{response_format}: {body}");
+    }
+    // The known text formats pass the checks (the fake model then fails to load on its own path).
+    for response_format in [json!({ "type": "text" }), json!({ "type": "json_object" })] {
+        let (status, body) = send(response_format.clone()).await;
+        assert_ne!(status, StatusCode::BAD_REQUEST, "{response_format}: {body}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn forced_tool_choice_needs_a_declared_tool() {
     let dir = std::env::temp_dir().join(format!("ocak-tool-choice-empty-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

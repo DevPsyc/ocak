@@ -83,7 +83,12 @@ pub(crate) async fn hf_cancel(State(st): State<Arc<AppState>>, AxPath(id): AxPat
 
 pub(crate) async fn hf_resume(State(st): State<Arc<AppState>>, AxPath(id): AxPath<u64>) -> Response {
     let st2 = Arc::clone(&st);
-    blocking(move || crate::hf::resume(&st2, id)).await
+    match tokio::task::spawn_blocking(move || crate::hf::resume(&st2, id)).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(crate::hf::ResumeError::NotFound)) => oai_error(StatusCode::NOT_FOUND, "no such download"),
+        Ok(Err(crate::hf::ResumeError::Failed(e))) => oai_error(StatusCode::BAD_REQUEST, e),
+        Err(e) => oai_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
 }
 
 pub(crate) async fn hf_clear(State(st): State<Arc<AppState>>) -> Response {

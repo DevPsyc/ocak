@@ -868,22 +868,29 @@ pub(crate) fn clear(st: &AppState) {
     persist(st);
 }
 
+pub(crate) enum ResumeError {
+    /// No download has this id.
+    NotFound,
+    /// The request was refused or the job could not be started.
+    Failed(String),
+}
+
 /// Starts a new job for the files of a stopped one (failed, cancelled or interrupted), from the partial files on disk.
 /// The old job is replaced by the new one.
-pub(crate) fn resume(st: &Arc<AppState>, id: u64) -> Result<Value, String> {
+pub(crate) fn resume(st: &Arc<AppState>, id: u64) -> Result<Value, ResumeError> {
     let (repo, files) = {
         let jobs = st.downloads.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        let j = jobs.iter().find(|j| j.id == id).ok_or("unknown download")?;
+        let j = jobs.iter().find(|j| j.id == id).ok_or(ResumeError::NotFound)?;
         let stopped = matches!(
             *j.state.lock().unwrap_or_else(|e| e.into_inner()),
             JobState::Failed(_) | JobState::Cancelled | JobState::Interrupted
         );
         if !stopped {
-            return Err("the download is not stopped".into());
+            return Err(ResumeError::Failed("the download is not stopped".into()));
         }
         (j.repo.clone(), j.files.clone())
     };
-    let r = launch(st, &repo, files)?;
+    let r = launch(st, &repo, files).map_err(ResumeError::Failed)?;
     st.downloads.jobs.lock().unwrap_or_else(|e| e.into_inner()).retain(|j| j.id != id);
     persist(st);
     Ok(r)

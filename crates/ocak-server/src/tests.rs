@@ -1857,3 +1857,33 @@ async fn forced_tool_choice_needs_a_declared_tool() {
     assert_ne!(st, StatusCode::BAD_REQUEST, "{body}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn hf_resume_unknown_download_is_not_found() {
+    let dir = std::env::temp_dir().join(format!("ocak-hf-resume-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // A finished download is listed, but only a stopped one can be resumed.
+    let jobs = json!({
+        "jobs": [{
+            "id": 7, "repo": "o/r", "state": "done",
+            "files": [{"path": "m-Q4.gguf", "name": "m-Q4.gguf", "size": 10, "sha256": "a".repeat(64)}]
+        }]
+    });
+    std::fs::write(dir.join(".ocak-downloads.json"), jobs.to_string()).unwrap();
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        backend: BackendKind::CpuAvx2,
+        ..Default::default()
+    }));
+    // No such download: 404, like cancel.
+    for op in ["resume", "cancel"] {
+        let (st, body) = call(&app, "POST", &format!("/v1/ocak/hf/downloads/999/{op}"), None).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{op}: {body}");
+    }
+    // A download that is not stopped is refused with 400.
+    let (st, body) = call(&app, "POST", "/v1/ocak/hf/downloads/7/resume", None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("not stopped"), "{body}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

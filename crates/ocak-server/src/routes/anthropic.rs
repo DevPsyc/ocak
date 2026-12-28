@@ -82,6 +82,9 @@ pub(crate) async fn anthropic_messages(State(st): State<Arc<AppState>>, Json(mut
         )
             .into_response();
     };
+    if let Some(e) = not_a_chat_model(&entry) {
+        return invalid_request(e);
+    }
     if st.engine_kind(&entry) != "native-vulkan" {
         return (
             StatusCode::NOT_IMPLEMENTED,

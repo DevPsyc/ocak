@@ -1857,3 +1857,96 @@ async fn forced_tool_choice_needs_a_declared_tool() {
     assert_ne!(st, StatusCode::BAD_REQUEST, "{body}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn tiny_gguf_kv_str(path: &std::path::Path, key: &str, value: &str) {
+    let mut b = b"GGUF".to_vec();
+    b.extend_from_slice(&3u32.to_le_bytes());
+    b.extend_from_slice(&0u64.to_le_bytes()); // tensors
+    b.extend_from_slice(&2u64.to_le_bytes()); // kv
+    let kv = |b: &mut Vec<u8>, k: &str, v: &str| {
+        b.extend_from_slice(&(k.len() as u64).to_le_bytes());
+        b.extend_from_slice(k.as_bytes());
+        b.extend_from_slice(&8u32.to_le_bytes()); // string
+        b.extend_from_slice(&(v.len() as u64).to_le_bytes());
+        b.extend_from_slice(v.as_bytes());
+    };
+    kv(&mut b, "general.architecture", "llama");
+    kv(&mut b, key, value);
+    std::fs::write(path, b).unwrap();
+}
+
+fn tiny_gguf_reranker(path: &std::path::Path) {
+    let mut b = b"GGUF".to_vec();
+    b.extend_from_slice(&3u32.to_le_bytes());
+    b.extend_from_slice(&1u64.to_le_bytes()); // tensors
+    b.extend_from_slice(&1u64.to_le_bytes()); // kv
+    b.extend_from_slice(&20u64.to_le_bytes());
+    b.extend_from_slice(b"general.architecture");
+    b.extend_from_slice(&8u32.to_le_bytes());
+    b.extend_from_slice(&5u64.to_le_bytes());
+    b.extend_from_slice(b"llama");
+    let name = b"cls.output.weight";
+    b.extend_from_slice(&(name.len() as u64).to_le_bytes());
+    b.extend_from_slice(name);
+    b.extend_from_slice(&2u32.to_le_bytes()); // n_dims
+    b.extend_from_slice(&1u64.to_le_bytes());
+    b.extend_from_slice(&1u64.to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes()); // F32
+    b.extend_from_slice(&0u64.to_le_bytes()); // offset
+    let data_offset = b.len().div_ceil(32) * 32;
+    b.resize(data_offset + 4, 0);
+    std::fs::write(path, b).unwrap();
+}
+
+#[tokio::test]
+async fn chat_rejects_reranker_and_decision_models() {
+    let dir = std::env::temp_dir().join(format!("ocak-non-chat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf_reranker(&dir.join("reranker.gguf"));
+    tiny_gguf_kv_str(&dir.join("decider.gguf"), "llama.decision.type", "d1");
+    tiny_gguf(&dir.join("tiny.gguf"));
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    }));
+    for (model, route) in [("reranker", "/v1/rerank"), ("decider", "/v1/systemone")] {
+        let requests = [
+            (
+                "/v1/chat/completions",
+                json!({ "model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}] }),
+            ),
+            ("/v1/completions", json!({ "model": model, "max_tokens": 1, "prompt": "hi" })),
+            (
+                "/v1/messages",
+                json!({ "model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}] }),
+            ),
+        ];
+        for (uri, body) in requests {
+            let (st, reply) = call(&app, "POST", uri, Some(body)).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{model} {uri}: {reply}");
+            assert!(reply.contains("cannot chat"), "{model} {uri}: {reply}");
+            assert!(reply.contains(route), "{model} {uri}: {reply}");
+        }
+    }
+    // A regular model passes the check (the fake model then fails to load on its own path).
+    let (st, body) = call(
+        &app,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({ "model": "tiny", "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}] })),
+    )
+    .await;
+    assert_ne!(st, StatusCode::BAD_REQUEST, "{body}");
+    // The reranker route still takes the reranker model (it then fails to load the fake file).
+    let (st, body) = call(
+        &app,
+        "POST",
+        "/v1/rerank",
+        Some(json!({ "model": "reranker", "query": "a", "documents": ["b"] })),
+    )
+    .await;
+    assert_ne!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert!(!body.contains("cannot chat"), "{body}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

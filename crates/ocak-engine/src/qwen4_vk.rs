@@ -3178,7 +3178,7 @@ impl Qwen4VkExec {
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
             .filter(|&v| v.is_finite() && v >= 0.0)
-            .unwrap_or(0.30);
+            .unwrap_or(0.0);
         let miss_skip = std::env::var("OCAK_MISS_SKIP_THRESH")
             .ok()
             .and_then(|v| v.parse::<f32>().ok())

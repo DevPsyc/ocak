@@ -656,6 +656,17 @@ async fn async_main(cli: Cli) -> Result<()> {
             if let Some(report) = ocak_vk::take_gpu_profile_report() {
                 eprintln!("{report}");
             }
+            if let Some(ct) = eng.expert_cache_totals() {
+                let total = ct.hits + ct.misses;
+                let hit_pct = if total > 0 { 100.0 * ct.hits as f64 / total as f64 } else { 0.0 };
+                let fill_mb = ct.fill_bytes as f64 / (1024.0 * 1024.0);
+                let mb_per_tok = if res.timings.predicted_n > 0 { fill_mb / res.timings.predicted_n as f64 } else { 0.0 };
+                let implied_gb_s = mb_per_tok * res.timings.predicted_per_second / 1024.0;
+                eprintln!(
+                    "expert_cache: hits={} misses={} ({:.1}% hit) | fill={:.1} MiB ({:.2} MiB/tok, implied {:.2} GiB/s PCIe)",
+                    ct.hits, ct.misses, hit_pct, fill_mb, mb_per_tok, implied_gb_s
+                );
+            }
         }
         Cmd::Shrink {
             model,

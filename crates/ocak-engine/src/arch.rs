@@ -353,6 +353,8 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         default_cpu_moe: 12,
         moe_vram_reserve_mb: 2560,
         allows_custom_rope_scaling: true,
+        image_linear_positions: true,
+        image_pad_token: "<|unused_200054|>",
         ..ArchSpec::base("inkling2_loop")
     },
     ArchSpec {

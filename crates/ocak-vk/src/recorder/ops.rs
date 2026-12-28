@@ -392,6 +392,20 @@ impl<'a> Recorder<'a> {
         self.dispatch_raw(&self.ctx.pipelines.add, &[a.buf, b.buf], bytemuck::cast_slice(&pc), gx, gy, batch);
     }
 
+    /// `a[t][i] += b[t][i] * s[i]` for `rows` rows of width `m`.
+    pub fn add_scaled_rows(&mut self, a: &Buffer, b: &Buffer, s: &Buffer, m: u32, rows: u32) {
+        let pc = [m, m * rows];
+        let (gx, gy) = groups_1d(m * rows, 256);
+        self.dispatch_raw(
+            &self.ctx.pipelines.add_scaled_rows,
+            &[a.buf, b.buf, s.buf],
+            bytemuck::cast_slice(&pc),
+            gx,
+            gy,
+            1,
+        );
+    }
+
     pub fn add_scaled(&mut self, a: &Buffer, a_off: u64, b: &Buffer, b_off: u64, n: u32, scale: f32) {
         let pc = [off_u32(a_off), off_u32(b_off), n, scale.to_bits()];
         self.dispatch_raw(

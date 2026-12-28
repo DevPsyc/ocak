@@ -151,6 +151,7 @@ fn main() {
         "hist_back",
         "tap_mix",
         "top_prob",
+        "add_scaled_rows",
         "moe_tiles",
     ];
     let has_glslc = Command::new("glslc").arg("--version").output().is_ok();

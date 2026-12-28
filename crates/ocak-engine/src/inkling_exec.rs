@@ -3056,7 +3056,22 @@ impl InklingExec {
 
     /// Batched GPU prefill of up to `pb` tokens at positions pos0..
     fn forward_batch_gpu(&mut self, chunk: &[u32], pos0: usize, want: Want) -> Result<(Vec<u32>, Vec<f32>), EngineError> {
-        let nb = chunk.len();
+        let ne = self.n_embd;
+        let te = self.gguf.tensor(&self.tok_embd_name).unwrap();
+        let rb = self.tok_embd_ty.row_bytes(ne).unwrap();
+        let data = self.gguf.tensor_data(te);
+        let mut emb = vec![0f32; chunk.len() * ne];
+        for (t, &tok) in chunk.iter().enumerate() {
+            let row = &data[tok as usize * rb..(tok as usize + 1) * rb];
+            dequantize_row(self.tok_embd_ty, row, &mut emb[t * ne..(t + 1) * ne], ne);
+        }
+        self.run_batch_gpu(&emb, true, pos0, want)
+    }
+
+    /// `forward_batch_gpu` on input rows `[nb][n_embd]`: token embeddings (`tokens`) are normalised first, image
+    /// embeddings go in as they are.
+    fn run_batch_gpu(&mut self, emb: &[f32], tokens: bool, pos0: usize, want: Want) -> Result<(Vec<u32>, Vec<f32>), EngineError> {
+        let nb = emb.len() / self.n_embd;
         let (out, rows) = match want {
             Want::Last(out) => (out, None),
             _ => (
@@ -3069,14 +3084,6 @@ impl InklingExec {
         };
         let go_back = self.go_back.take();
         let ne = self.n_embd;
-        let te = self.gguf.tensor(&self.tok_embd_name).unwrap();
-        let rb = self.tok_embd_ty.row_bytes(ne).unwrap();
-        let data = self.gguf.tensor_data(te);
-        let mut emb = vec![0f32; nb * ne];
-        for (t, &tok) in chunk.iter().enumerate() {
-            let row = &data[tok as usize * rb..(tok as usize + 1) * rb];
-            dequantize_row(self.tok_embd_ty, row, &mut emb[t * ne..(t + 1) * ne], ne);
-        }
         let be = |e: ocak_vk::VkError| EngineError::Backend(e.to_string());
         let (Some(c), Some(gp), Some(bb)) = (&self.vk, &self.gpu_pipe, &self.batch) else {
             return Err(EngineError::Backend("inkling batched prefill unavailable".into()));
@@ -3085,12 +3092,14 @@ impl InklingExec {
         let b = nb as u32;
         let part = (self.pb * ne) as u64;
         let n = b * ne32;
-        c.upload(&bb.cur, 0, bytemuck::cast_slice(&emb)).map_err(be)?;
+        c.upload(&bb.cur, 0, bytemuck::cast_slice(emb)).map_err(be)?;
         let mut rec = c.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
         rec.set_defer_barriers(true);
         self.record_go_back(&mut rec, gp, go_back);
-        rec.rms_norm_batch(&bb.cur, 0, &gp.tok_norm, 0, &bb.cur, 0, ne32, self.eps, b);
-        rec.barrier();
+        if tokens {
+            rec.rms_norm_batch(&bb.cur, 0, &gp.tok_norm, 0, &bb.cur, 0, ne32, self.eps, b);
+            rec.barrier();
+        }
         let mut blk_count = 0u32;
         let mut passes_recorded = 0usize;
         macro_rules! layer {
@@ -3395,6 +3404,67 @@ impl Executor for InklingExec {
         Ok(())
     }
 
+    fn forward_image_embd(
+        &mut self,
+        embd: &[f32],
+        _deepstack: &[&[f32]],
+        pos: usize,
+        _rope: [i32; 3],
+        _page_table: &[u32],
+        out: Out,
+    ) -> Result<(), EngineError> {
+        if embd.len() != self.n_embd {
+            return Err(EngineError::Unsupported("image embedding width differs from the model's".into()));
+        }
+        self.forward_row(embd, false, pos, out, false).map(|_| ())
+    }
+
+    fn forward_image_batch(
+        &mut self,
+        embds: &[&[f32]],
+        deepstack: &[Vec<&[f32]>],
+        pos0: usize,
+        rope: &[[i32; 3]],
+        page_table: &[u32],
+        out: Out,
+    ) -> Result<(), EngineError> {
+        let n = embds.len();
+        if n < 2 || self.gpu_pipe.is_none() || !self.ensure_batch() {
+            for (i, e) in embds.iter().enumerate() {
+                let last = i + 1 == n;
+                let o = Out {
+                    logits: last && out.logits,
+                    hidden: last && out.hidden,
+                };
+                self.forward_image_embd(e, &deepstack[i], pos0 + i, rope[i], page_table, o)?;
+            }
+            return Ok(());
+        }
+        if embds.iter().any(|e| e.len() != self.n_embd) {
+            return Err(EngineError::Unsupported("image embedding width differs from the model's".into()));
+        }
+        if pos0 + n > self.max_ctx {
+            return Err(EngineError::Context(format!("pos {} >= max_ctx {}", pos0 + n - 1, self.max_ctx)));
+        }
+        let mut off = 0usize;
+        while off < n {
+            let rows = self.pacer.rows(self.pb, pos0 + off).min(n - off);
+            let last = off + rows == n;
+            self.far_back = self.head.as_ref().is_some_and(|h| off + rows + h.reach() < n);
+            self.run_batch_gpu(
+                &embds[off..off + rows].concat(),
+                false,
+                pos0 + off,
+                Want::Last(Out {
+                    logits: last && out.logits,
+                    hidden: last && out.hidden,
+                }),
+            )?;
+            off += rows;
+        }
+        Ok(())
+    }
+
     fn name(&self) -> String {
         if let Some(c) = &self.vk {
             format!(
@@ -3616,25 +3686,31 @@ impl InklingExec {
     }
 
     fn forward_inner(&mut self, token: u32, pos: usize, out: Out, argmax: bool) -> Result<Option<u32>, EngineError> {
+        let emb = self.embedding(token);
+        self.forward_row(&emb, true, pos, out, argmax)
+    }
+
+    /// One input row: a token embedding (`token`), which is normalised first, or an image embedding.
+    fn forward_row(&mut self, emb: &[f32], token: bool, pos: usize, out: Out, argmax: bool) -> Result<Option<u32>, EngineError> {
         if pos >= self.max_ctx {
             return Err(EngineError::Context(format!("pos {pos} >= max_ctx {}", self.max_ctx)));
         }
         let tau = 1.0 + self.log_scale_alpha * (((pos as f32 + 1.0) / self.log_scale_floor).max(1.0)).ln();
         self.print_expert_stats();
 
-        let emb = self.embedding(token);
-
         // Fast path: ENTIRE 48-layer looped forward pass in ONE SINGLE Vulkan vkQueueSubmit!
         let go_back = self.go_back.take();
         if let (Some(c), Some(gp)) = (&self.vk, &self.gpu_pipe) {
             let ne = self.n_embd as u32;
-            c.upload(&gp.cur, 0, bytemuck::cast_slice(&emb))
+            c.upload(&gp.cur, 0, bytemuck::cast_slice(emb))
                 .map_err(|e| EngineError::Backend(e.to_string()))?;
             let mut rec = c.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
             rec.set_defer_barriers(true);
             self.record_go_back(&mut rec, gp, go_back);
-            rec.rms_norm(&gp.cur, 0, &gp.tok_norm, 0, &gp.cur, 0, ne, self.eps);
-            rec.barrier();
+            if token {
+                rec.rms_norm(&gp.cur, 0, &gp.tok_norm, 0, &gp.cur, 0, ne, self.eps);
+                rec.barrier();
+            }
             let mut blk_count = 0u32;
 
             // Prelude: 0..core_start
@@ -3771,7 +3847,11 @@ impl InklingExec {
             return Ok(None);
         }
 
-        let mut cur = rms_norm_weighted(&emb, &self.tok_norm, self.eps);
+        let mut cur = if token {
+            rms_norm_weighted(emb, &self.tok_norm, self.eps)
+        } else {
+            emb.to_vec()
+        };
 
         let mut blocks: Vec<Vec<f32>> = Vec::new();
         // Prelude: 0..core_start

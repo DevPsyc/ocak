@@ -246,6 +246,7 @@ pub(crate) struct Pipelines {
     pub(crate) hist_back: PipelineBundle,
     pub(crate) tap_mix: PipelineBundle,
     pub(crate) top_prob: PipelineBundle,
+    pub(crate) add_scaled_rows: PipelineBundle,
     pub(crate) inkling_attn: PipelineBundle,
     /// Tiled prefill matmul, indexed by `qmmt_index`.
     pub(crate) qmmt: Vec<PipelineBundle>,
@@ -479,6 +480,7 @@ impl Pipelines {
             &self.hist_back,
             &self.tap_mix,
             &self.top_prob,
+            &self.add_scaled_rows,
             &self.inkling_attn,
             &self.argmax,
         ]
@@ -1105,6 +1107,12 @@ impl Pipelines {
             )?,
             tap_mix: bp(include_bytes!(concat!(env!("OUT_DIR"), "/tap_mix.spv")), "tap_mix", 3, 16)?,
             top_prob: bp(include_bytes!(concat!(env!("OUT_DIR"), "/top_prob.spv")), "top_prob", 2, 12)?,
+            add_scaled_rows: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/add_scaled_rows.spv")),
+                "add_scaled_rows",
+                3,
+                8,
+            )?,
             hist_back: bp(include_bytes!(concat!(env!("OUT_DIR"), "/hist_back.spv")), "hist_back", 2, 16)?,
             inkling_conv: bp(include_bytes!(concat!(env!("OUT_DIR"), "/inkling_conv.spv")), "inkling_conv", 5, 48)?,
             inkling_attn: bp(

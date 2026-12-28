@@ -341,6 +341,12 @@ impl NativeEngine {
         }
     }
 
+    /// Models that continue a chat about a picture as they do one of text (`linear_reuse`): the kept tokens are then the
+    /// prompt's cache keys, which hold the image content.
+    pub(super) fn linear_image_reuse(&self) -> bool {
+        self.cfg.arch == "inkling2_loop"
+    }
+
     /// Position at which a Qwen4 / Nemotron-H request snapshots its linear state: the start of the last
     /// `<|im_start|>` turn (the generation prompt), if it lies inside the part still to be evaluated.
     pub(super) fn linear_snap_point(&self, tokens: &[u32], cache_n: usize, has_images: bool) -> Option<usize> {

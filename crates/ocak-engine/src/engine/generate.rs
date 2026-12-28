@@ -366,7 +366,10 @@ impl NativeEngine {
 
         // Prefix match via RadixPager: never match the very last token so we always get fresh logits for it.
         // Hybrid models can only resume at a page boundary where a recurrent-state snapshot exists.
-        let (cache_n, mut pages) = if has_images && self.cfg.is_hybrid {
+        let image_reuse = has_images && self.linear_image_reuse();
+        let (cache_n, mut pages) = if image_reuse {
+            self.match_prefix_for_prompt(&cache_keys)?
+        } else if has_images && self.cfg.is_hybrid {
             // Hybrid executors keep one sequence's state: nothing of an earlier prompt is reusable here (the live one
             // is parked first where the executor can).
             if !self.rec_ok {
@@ -405,7 +408,7 @@ impl NativeEngine {
             }
         }
         let mut mid_snap: Option<(Vec<u32>, Vec<u8>)> = None;
-        if has_images && self.cfg.is_hybrid {
+        if has_images && self.cfg.is_hybrid && !image_reuse {
             // A hybrid executor holds one sequence's state: an image prompt starts from scratch, and whatever
             // state the cached text prefix described is gone afterwards.
             if let Err(e) = self.exec.reset_recurrent() {
@@ -512,9 +515,10 @@ impl NativeEngine {
                 mtp_pos += self.warm_mtp(&tail_rows[..n_rows], &tokens[win_start + 1..prompt_len], mtp_pos);
             }
         }
-        let pending_snap = if !has_images && !self.rec_ok && end_snap_arch(&self.cfg.arch) && prompt_len > 1 {
+        let pending_snap = if (!has_images || image_reuse) && !self.rec_ok && end_snap_arch(&self.cfg.arch) && prompt_len > 1 {
+            let keys = if has_images { &cache_keys } else { &tokens };
             match self.exec.export_linear_state() {
-                Ok(b) => b.map(|b| (tokens[..prompt_len].to_vec(), b)),
+                Ok(b) => b.map(|b| (keys[..prompt_len].to_vec(), b)),
                 Err(e) => {
                     self.pager.release(&pages);
                     return Err(e);
@@ -1623,10 +1627,17 @@ impl NativeEngine {
         // Only cache tokens whose forward pass actually populated the KV cache!
         if has_images {
             let upto = eval_len.min(tokens.len());
+            let mut keys = cache_keys;
+            keys.extend_from_slice(&tokens[prompt_len.min(upto)..upto]);
             if upto > prompt_len && !self.cfg.is_hybrid {
-                let mut keys = cache_keys.clone();
-                keys.extend_from_slice(&tokens[prompt_len..upto]);
                 self.pager.insert_prefix(&keys, &pages);
+            } else if self.linear_image_reuse() {
+                if upto >= prompt_len && !linear_dirty {
+                    self.linear_cached = keys;
+                }
+                if eval_len.saturating_sub(prompt_len) <= 256 {
+                    self.linear_snap = pending_snap;
+                }
             }
         } else if !self.cfg.is_hybrid {
             self.pager.insert_prefix(&tokens[..eval_len.min(tokens.len())], &pages);

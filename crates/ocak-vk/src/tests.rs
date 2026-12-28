@@ -619,6 +619,30 @@ fn vk_top_prob_matches_softmax() {
 }
 
 #[test]
+fn vk_add_scaled_rows_matches_cpu() {
+    let c = ctx();
+    let mut rng = Lcg(77);
+    let (m, rows) = (40usize, 23usize);
+    let mut v = |n: usize| (0..n).map(|_| rng.f() * 2.0 - 1.0).collect::<Vec<f32>>();
+    // Three rows past the end stay as they are.
+    let (a, b, s) = (v(m * (rows + 3)), v(m * (rows + 3)), v(m));
+    let bufs = [&a, &b, &s].map(|x| {
+        let buf = c.create_device_buffer((x.len() * 4) as u64).unwrap();
+        c.upload(&buf, 0, bytemuck::cast_slice(x)).unwrap();
+        buf
+    });
+    let mut rec = c.begin();
+    rec.add_scaled_rows(&bufs[0], &bufs[1], &bufs[2], m as u32, rows as u32);
+    rec.finish_and_wait().unwrap();
+    let mut out = vec![0f32; a.len()];
+    c.download(&bufs[0], 0, bytemuck::cast_slice_mut(&mut out)).unwrap();
+    for (i, &got) in out.iter().enumerate() {
+        let want = if i < m * rows { a[i] + b[i] * s[i % m] } else { a[i] };
+        assert!((got - want).abs() < 1e-6, "{i}: {got} != {want}");
+    }
+}
+
+#[test]
 fn vk_row_tiled_matvec_matches_single_bitwise() {
     // The kernel that takes 4 rows per subgroup (qmv_q8r.comp) against the one-token matvec, with a last group of 1 row.
     let c = ctx();

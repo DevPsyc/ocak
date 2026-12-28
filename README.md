@@ -223,10 +223,11 @@ run `cargo build --release`.
 - The Vulkan backend needs a Vulkan 1.3 GPU with `shaderInt8` and 8-bit storage
   support (check with `vulkaninfo`). Older cards without fp16 arithmetic (`shaderFloat16`),
   such as NVIDIA Maxwell (GTX 750 Ti), work too, but not with Qwen4.
-- The HIP backend (ROCm) is Linux-only; on Windows Ocak uses Vulkan, which is also
-  the faster one for most models.
-- GPU telemetry read from amdgpu sysfs is Linux-only, so power and temperature readings are not
-  available on Windows.
+- Use the Vulkan backend: it is the default and the faster one for most models. The HIP backend is
+  developed on Linux; on Windows it looks for ROCm's DLLs (`OCAK_HIP_DIR`, `HIP_PATH`), but that is
+  experimental, and without them Ocak uses Vulkan.
+- NVIDIA cards show live load, memory, temperature and power on Windows as on Linux (read from
+  the driver). For AMD and Intel cards on Windows these readings are not available yet.
 - Config and caches live under `%USERPROFILE%` (used in place of `$HOME`).
 - Please report problems with your GPU/driver in a GitHub issue.
 

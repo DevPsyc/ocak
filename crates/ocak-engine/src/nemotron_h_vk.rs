@@ -13,7 +13,7 @@ use ocak_vk::{Buffer, VkContext};
 use crate::exec::{EngineError, Executor, Out, SlotStep};
 use crate::expert_cache::ExpertCache;
 use crate::nemochonk_vk::{cpu_latent_experts, upload_experts, upload_f32, upload_weight, WeightBuf};
-use crate::nemotron_h_exec::{gated_experts, NemotronHCfg, NhKind};
+use crate::nemotron_h_exec::{routed_experts, NemotronHCfg, NhKind};
 use crate::seq_store::{RowSeq, SeqShape, SeqStore, PAGE_TOKENS};
 
 fn be(e: impl std::fmt::Display) -> EngineError {
@@ -1041,7 +1041,7 @@ impl NemotronHVkExec {
                                 rec.finish_and_read(&mut reads).map_err(be)?;
                             }
                             let out = match gate_ti {
-                                Some(gate) => gated_experts(&self.g, [gate, up_ti, down_ti], &ids, &ws, &xin, nu),
+                                Some(_) => routed_experts(&self.g, gate_ti.as_ref(), [up_ti, down_ti], &ids, &ws, &xin, nu),
                                 None => {
                                     cpu_latent_experts(&self.g, up_ti, down_ti, n_exp as usize, &ids, &ws, &xin, n_tok, nu, din, ffe, 0.0)
                                 }

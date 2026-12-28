@@ -1656,6 +1656,53 @@ pub fn ssm_conv_silu(x: &[f32], conv_w: &[f32], state: &mut [f32], out: &mut [f3
     }
 }
 
+/// One row of a Mamba2 scan: `state = state * decay + b * x`, returns `dot(state, c)`.
+#[inline]
+pub fn ssm_scan_row(state: &mut [f32], b: &[f32], c: &[f32], decay: f32, x: f32) -> f32 {
+    let n = state.len();
+    assert!(b.len() == n && c.len() == n);
+    #[cfg(target_arch = "x86_64")]
+    if n >= 16 && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        // SAFETY: the features are there and the three slices have the same length.
+        return unsafe { ssm_scan_row_avx2(state, b, c, decay, x) };
+    }
+    let mut sum = 0.0f32;
+    for ((s, &b), &c) in state.iter_mut().zip(b).zip(c) {
+        *s = *s * decay + b * x;
+        sum += *s * c;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn ssm_scan_row_avx2(state: &mut [f32], b: &[f32], c: &[f32], decay: f32, x: f32) -> f32 {
+    use std::arch::x86_64::*;
+    let n = state.len();
+    let (sp, bp, cp) = (state.as_mut_ptr(), b.as_ptr(), c.as_ptr());
+    let (vd, vx) = (_mm256_set1_ps(decay), _mm256_set1_ps(x));
+    let mut acc = [_mm256_setzero_ps(); 4];
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let v = _mm256_fmadd_ps(_mm256_loadu_ps(sp.add(i)), vd, _mm256_mul_ps(_mm256_loadu_ps(bp.add(i)), vx));
+        _mm256_storeu_ps(sp.add(i), v);
+        let a = &mut acc[i / 8 % 4];
+        *a = _mm256_fmadd_ps(v, _mm256_loadu_ps(cp.add(i)), *a);
+        i += 8;
+    }
+    let v = _mm256_add_ps(_mm256_add_ps(acc[0], acc[1]), _mm256_add_ps(acc[2], acc[3]));
+    let t = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
+    let t = _mm_add_ps(t, _mm_movehl_ps(t, t));
+    let mut sum = _mm_cvtss_f32(_mm_add_ss(t, _mm_shuffle_ps::<1>(t, t)));
+    while i < n {
+        let v = *sp.add(i) * decay + *bp.add(i) * x;
+        *sp.add(i) = v;
+        sum += v * *cp.add(i);
+        i += 1;
+    }
+    sum
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn deltanet_row_avx2(row: &mut [f32], k_norm: &[f32], q_norm: &[f32], g: f32, v_j: f32, b: f32) -> f32 {
@@ -2388,6 +2435,23 @@ mod tests {
                 row[i],
                 row_ref[i]
             );
+        }
+    }
+
+    #[test]
+    fn ssm_scan_row_matches_the_plain_loop() {
+        for n in [3usize, 16, 37, 128] {
+            let v = |m: usize| -> Vec<f32> { (0..n).map(|i| ((i * m % 97) as f32 - 48.0) * 0.02).collect() };
+            let (mut state, b, c) = (v(31), v(17), v(53));
+            let mut want = state.clone();
+            let mut sum = 0.0f32;
+            for i in 0..n {
+                want[i] = want[i] * 0.9 + b[i] * 0.3;
+                sum += want[i] * c[i];
+            }
+            let got = ssm_scan_row(&mut state, &b, &c, 0.9, 0.3);
+            assert!((got - sum).abs() < 1e-4, "n={n}: {got} != {sum}");
+            assert!(state.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-6), "state, n={n}");
         }
     }
 }

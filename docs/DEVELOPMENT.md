@@ -335,7 +335,13 @@ Decided against, or not possible here, with the reason:
   llama.cpp: 0.0001 to 0.0015 with BF16 weights, 0.01 to 0.03 with Q4_K_M. **Granite 4.0-H (`granitehybrid`)** runs on the
   Nemotron-H executors: one of its blocks is two of their ops, the FFNs have a SiLU gate and a softmax router. H-350M BF16
   0.0001 to 0.0004, H-Tiny Q4_K_M 0.005 to 0.015 with the experts in VRAM, in host memory with and without the cache, and
-  on the CPU.
+  on the CPU; H-Small Q4_K_M 0.002 to 0.006, H-1B and H-Micro 0.005 to 0.02 on Vulkan and the CPU.
+- **Nemotron-H and Granite 4.0-H on the CPU** (`nemotron_h_exec.rs`): one path for single tokens and prompt chunks (64
+  tokens, 128 with experts). The Mamba2 scan runs one head after the other over the whole chunk, heads in parallel
+  (`ops::ssm_scan_row`), and each expert reads its weights once for all of its tokens (`routed_experts`, also used by the
+  Vulkan path for Granite's experts on the CPU). Ryzen 5 5600, Q4_K_M, 1354-token prompt, prompt / decode tok/s before
+  and after: H-1B 24 / 22 -> 218 / 33, H-Micro 15 / 13 -> 104 / 17, H-Tiny 24 / 20 -> 193 / 31. Vulkan with half of
+  H-Tiny's experts on the CPU: prompts 407 -> 769 tok/s, same text.
 - **Nemotron-H (`nemotron_h_moe`, `nemotron_h`)**: `nemotron_h_exec.rs` (CPU reference) and `nemotron_h_vk.rs`
   (Vulkan): Mamba2 layers with `mamba2_conv` (strided xBC input, conv bias) and `mamba2_scan` (one workgroup per head,
   the state in registers, the `D` skip and `silu(z)` gate fused; head_dim <= 64, d_state <= 128), no-RoPE GQA on the

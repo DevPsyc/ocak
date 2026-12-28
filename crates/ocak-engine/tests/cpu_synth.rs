@@ -2808,6 +2808,11 @@ fn granite_hybrid_cpu_and_vk_match() {
             err < 1e-3 * size,
             "granite hybrid metadata != scaled weights (moe={moe}, err={err}, size={size})"
         );
+        assert_logits_match(
+            "granite hybrid CPU batched vs per token",
+            &a,
+            &logits_batched(&mut NemotronHCpuExec::new(g.clone(), 256).unwrap()),
+        );
         #[cfg(feature = "vulkan")]
         {
             use ocak_engine::nemotron_h_vk::NemotronHVkExec;

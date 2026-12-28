@@ -1,11 +1,22 @@
 #version 460
-// out[i] = x[pos[i]]: puts the logits of Neutrino-2's output table, which is stored in four parts, in token order.
+// o[r][i] = x[r][pos[i]]: puts the logits of Neutrino-2's output table in token order. The table is stored in four parts,
+// and x has the results of a part for all rows r before those of the next one.
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer P { uint pos[]; };
 layout(set = 0, binding = 1) readonly buffer X { float x[]; };
 layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
-layout(push_constant) uniform PC { uint n; } pc;
+layout(push_constant) uniform PC { uint n; uint rows; uint stride; uint part[4]; } pc;
 void main() {
     uint i = gl_GlobalInvocationID.x;
-    if (i < pc.n) o[i] = x[pos[i]];
+    uint r = gl_WorkGroupID.y;
+    if (i >= pc.n) return;
+    uint p = pos[i];
+    uint at = 0u;
+    uint j = 0u;
+    while (j < 3u && p >= pc.part[j]) {
+        p -= pc.part[j];
+        at += pc.part[j] * pc.rows;
+        j++;
+    }
+    o[r * pc.stride + i] = x[at + r * pc.part[j] + p];
 }

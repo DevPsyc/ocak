@@ -5,7 +5,7 @@ use ash::vk;
 
 /// Workgroup grid for `n` elements at `wg` per group: one row of `n / wg` groups, or several rows once that exceeds the
 /// 65535 limit per dispatch dimension (the shader linearises with `gid.x + gid.y * numWorkGroups.x * wg`).
-fn groups_1d(n: u32, wg: u32) -> (u32, u32) {
+pub(super) fn groups_1d(n: u32, wg: u32) -> (u32, u32) {
     let groups = n.div_ceil(wg).max(1);
     if groups <= 65535 {
         (groups, 1)

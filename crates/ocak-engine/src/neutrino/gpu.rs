@@ -163,6 +163,8 @@ const REGIONS: [PackedInput; 5] = [
 ];
 const MAX_RANK: u32 = 256;
 const MAX_ROWS: u32 = 3072;
+/// Hidden states that `logits` takes.
+pub(crate) const MAX_ROWS_OUT: u32 = 8;
 
 impl Scratch {
     /// Floats that `new` allocates per token.
@@ -172,7 +174,7 @@ impl Scratch {
     }
 
     pub fn new(c: &Arc<VkContext>, cap: usize, n_used: usize, n_expert: usize) -> Result<Self, EngineError> {
-        let tiles = Recorder::max_moe_tiles((cap * n_used) as u32, n_expert as u32);
+        let tiles = Recorder::max_moe_tiles(cap as u32, (cap * n_used) as u32, n_expert as u32);
         let mk = |n: u32| c.create_device_buffer(n as u64 * cap as u64 * 4).map_err(backend);
         let fixed: u32 = REGIONS.iter().map(|r| r.words()).sum();
         Ok(Self {
@@ -213,6 +215,8 @@ struct Output {
     rows: Buffer,
     /// One zero: the only matrix of the tail.
     id: Buffer,
+    /// `moe_group`'s list for several rows of it.
+    list: Buffer,
 }
 
 pub(crate) struct GpuPacked {
@@ -259,8 +263,9 @@ impl GpuPacked {
                 pos: upload(c, &o.pos)?,
                 n_vocab: o.pos.len() as u32,
                 rot: Rot::new(c, &o.q4.rot, false, &o.q4.name)?,
-                rows: c.create_device_buffer(rows as u64 * 4).map_err(backend)?,
+                rows: c.create_device_buffer(rows as u64 * 4 * MAX_ROWS_OUT as u64).map_err(backend)?,
                 id: upload(c, &[0u32])?,
+                list: c.create_device_buffer(4 * (1 + MAX_ROWS_OUT as u64)).map_err(backend)?,
             },
             one: Scratch::new(c, 1, n_used, n_expert)?,
         })
@@ -345,14 +350,14 @@ impl GpuPacked {
         };
         let y_off = s.region(region);
         e.rot.record(rec, x, 0, &s.y, y_off, vectors);
-        if let (false, Some((list, n_expert, _))) = (down, list) {
-            rec.moe_tiles(list, n_expert, n * n_used, &s.tiles); // the down experts have the same
+        if let (false, Some((list, n_expert, cap))) = (down, list) {
+            rec.moe_tiles(list, n_expert, cap, n * n_used, &s.tiles); // the down experts have the same
         }
         rec.barrier();
         let w = e.buffers(&self.codebook);
         match list {
             Some((list, n_expert, cap)) => {
-                let work = (&s.tiles, Recorder::max_moe_tiles(n * n_used, n_expert));
+                let work = (&s.tiles, Recorder::max_moe_tiles(cap, n * n_used, n_expert));
                 rec.trellis_mm(&w, list, n_expert, cap, work, &s.y, y_off, x_div, out, 0, e.m, e.tiles)
             }
             None => rec.trellis_mv(&w, ids, n * n_used, &s.y, y_off, x_div, out, 0, e.m, e.tiles),
@@ -360,22 +365,39 @@ impl GpuPacked {
         rec.barrier();
     }
 
-    /// The logits of one hidden state, with the barriers.
-    pub fn logits(&self, rec: &mut Recorder<'_>, x: &Buffer, out: &Buffer) {
-        let (o, s) = (&self.out, &self.one);
-        o.rot.record(rec, x, 0, &s.y, s.region(0), 1);
-        o.tail.rot.record(rec, x, 0, &s.y, s.region(4), 1);
-        rec.barrier();
-        self.nf(rec, &o.q4, s, 0, 1, &o.rows, 0);
-        self.nf(rec, &o.q3, s, 0, 1, &o.rows, o.q4.m as u64);
-        let at = (o.q4.m + o.q3.m) as u64;
-        let w = o.tail.buffers(&o.tail_codebook);
-        rec.trellis_mv(&w, &o.id, 1, &s.y, s.region(4), 1, &o.rows, at, o.tail.m, o.tail.tiles);
-        if o.n_rest > 0 {
-            plain(rec, &o.rest, x, 0, &o.rows, at + o.tail.m as u64, o.q4.k, o.n_rest, 1);
+    /// The logits of `n` hidden states (at most `MAX_ROWS_OUT`), `stride` floats apart in `out`, with the barriers. Several
+    /// need a batch's scratch buffers.
+    pub fn logits(&self, rec: &mut Recorder<'_>, batch: Option<&Scratch>, x: &Buffer, n: u32, out: &Buffer, stride: u32) {
+        let (o, s) = (&self.out, batch.unwrap_or(&self.one));
+        assert!(n <= s.cap && n <= MAX_ROWS_OUT);
+        o.rot.record(rec, x, 0, &s.y, s.region(0), n);
+        o.tail.rot.record(rec, x, 0, &s.y, s.region(4), n);
+        if n > 1 {
+            // All rows are entries of the only matrix.
+            let mut list = vec![n];
+            list.extend(0..n);
+            rec.update(&o.list, 0, bytemuck::cast_slice(&list));
+            rec.barrier();
+            rec.moe_tiles(&o.list, 1, MAX_ROWS_OUT, n, &s.tiles);
         }
         rec.barrier();
-        rec.gather_rows(&o.pos, &o.rows, out, o.n_vocab);
+        let part = [o.q4.m, o.q3.m, o.tail.m, o.n_rest];
+        let at = |i: usize| part[..i].iter().sum::<u32>() as u64 * n as u64;
+        self.nf(rec, &o.q4, s, 0, n, &o.rows, 0);
+        self.nf(rec, &o.q3, s, 0, n, &o.rows, at(1));
+        let w = o.tail.buffers(&o.tail_codebook);
+        let (y, m, tiles) = (s.region(4), o.tail.m, o.tail.tiles);
+        if n > 1 {
+            let work = (&s.tiles, Recorder::max_moe_tiles(MAX_ROWS_OUT, n, 1));
+            rec.trellis_mm(&w, &o.list, 1, MAX_ROWS_OUT, work, &s.y, y, 1, &o.rows, at(2), m, tiles);
+        } else {
+            rec.trellis_mv(&w, &o.id, 1, &s.y, y, 1, &o.rows, at(2), m, tiles);
+        }
+        if o.n_rest > 0 {
+            plain(rec, &o.rest, x, 0, &o.rows, at(3), o.q4.k, o.n_rest, n);
+        }
+        rec.barrier();
+        rec.gather_rows(&o.pos, &o.rows, out, o.n_vocab, n, stride, part);
         rec.barrier();
     }
 }

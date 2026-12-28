@@ -7,9 +7,13 @@ use crate::*;
 pub(crate) struct PackedPipelines {
     rot: [PipelineBundle; 4],
     trellis_mv: PipelineBundle,
+    /// The entries of a few vectors: most matrices have one or two.
+    trellis_m4: PipelineBundle,
     trellis_mm: PipelineBundle,
     /// By code size, from 3 bits.
     nf_mv: [PipelineBundle; 3],
+    /// The same for a few vectors.
+    nf_m4: [PipelineBundle; 3],
     /// 4 and 5 bits.
     nf_mm: [PipelineBundle; 2],
     gather_rows: PipelineBundle,
@@ -18,8 +22,14 @@ pub(crate) struct PackedPipelines {
 
 impl PackedPipelines {
     pub(crate) fn destroy(&self, dev: &ash::Device) {
-        let all = self.rot.iter().chain(&self.nf_mv).chain(&self.nf_mm);
-        for p in all.chain([&self.trellis_mv, &self.trellis_mm, &self.gather_rows, &self.moe_tiles]) {
+        let all = self.rot.iter().chain(&self.nf_mv).chain(&self.nf_m4).chain(&self.nf_mm);
+        for p in all.chain([
+            &self.trellis_mv,
+            &self.trellis_m4,
+            &self.trellis_mm,
+            &self.gather_rows,
+            &self.moe_tiles,
+        ]) {
             unsafe {
                 dev.destroy_pipeline(p.pipeline, None);
                 dev.destroy_pipeline_layout(p.layout, None);
@@ -45,6 +55,8 @@ pub enum PackedInput {
 /// Vectors that a workgroup of the batched kernels takes.
 const NV: u32 = 16;
 const NF_NV: u32 = 32;
+/// Most vectors for the kernels that take 4 at a time.
+const FEW: u32 = 8;
 /// Smallest number of vectors for them.
 const MIN_BATCH: u32 = 2;
 
@@ -120,14 +132,20 @@ impl VkContext {
             } else {
                 pipe!("trellis_mv", 7, 28)
             },
+            trellis_m4: if self.has_int16 {
+                pipe!("trellis_m4_i16", 8, 28)
+            } else {
+                pipe!("trellis_m4", 8, 28)
+            },
             trellis_mm: if self.has_int16 {
                 pipe!("trellis_mm_i16", 8, 28)
             } else {
                 pipe!("trellis_mm", 8, 28)
             },
             nf_mv: [pipe!("nf3_mv", 4, 20), pipe!("nf4_mv", 4, 20), pipe!("nf5_mv", 4, 20)],
+            nf_m4: [pipe!("nf3_m4", 4, 20), pipe!("nf4_m4", 4, 20), pipe!("nf5_m4", 4, 20)],
             nf_mm: [pipe!("nf4_mm", 4, 20), pipe!("nf5_mm", 4, 20)],
-            gather_rows: pipe!("gather_rows", 3, 4),
+            gather_rows: pipe!("gather_rows", 3, 28),
             moe_tiles: pipe!("moe_tiles", 2, 12),
         };
         if let Err(built) = self.packed.set(built) {
@@ -179,15 +197,24 @@ impl Recorder<'_> {
         self.dispatch_raw(pipe, &bufs, bytemuck::cast_slice(&pc), m.div_ceil(64), n, 1);
     }
 
-    /// Most tiles that `moe_tiles` lists for `entries` in `n_groups` groups.
-    pub fn max_moe_tiles(entries: u32, n_groups: u32) -> u32 {
-        entries / NV + n_groups
+    /// Entries of a tile for a batch with at most `cap` entries per group.
+    fn moe_tile(cap: u32) -> u32 {
+        if cap <= FEW {
+            4
+        } else {
+            NV
+        }
+    }
+
+    /// Most tiles that `moe_tiles` lists for `entries` in `n_groups` groups of at most `cap`.
+    pub fn max_moe_tiles(cap: u32, entries: u32, n_groups: u32) -> u32 {
+        entries.min(entries / Self::moe_tile(cap) + n_groups)
     }
 
     /// Lists the work of `trellis_mm` for `entries` that `moe_group` sorted into `list`.
-    pub fn moe_tiles(&mut self, list: &Buffer, n_groups: u32, entries: u32, tiles: &Buffer) {
+    pub fn moe_tiles(&mut self, list: &Buffer, n_groups: u32, cap: u32, entries: u32, tiles: &Buffer) {
         assert!(n_groups <= 512);
-        let pc = [n_groups, Self::max_moe_tiles(entries, n_groups), NV];
+        let pc = [n_groups, Self::max_moe_tiles(cap, entries, n_groups), Self::moe_tile(cap)];
         let pipe = &self.ctx.packed_pipelines().moe_tiles;
         self.dispatch_raw(pipe, &[list.buf, tiles.buf], bytemuck::cast_slice(&pc), 1, 1, 1);
     }
@@ -221,7 +248,8 @@ impl Recorder<'_> {
             out.buf,
             work.0.buf,
         ];
-        let pipe = &self.ctx.packed_pipelines().trellis_mm;
+        let p = self.ctx.packed_pipelines();
+        let pipe = if Self::moe_tile(cap) == 4 { &p.trellis_m4 } else { &p.trellis_mm };
         self.dispatch_raw(pipe, &bufs, bytemuck::cast_slice(&pc), m.div_ceil(64), work.1, 1);
     }
 
@@ -242,7 +270,9 @@ impl Recorder<'_> {
     ) {
         let pc = [m, groups, n, off_u32(y_off), off_u32(out_off)];
         let p = self.ctx.packed_pipelines();
-        let (pipe, per) = if n >= MIN_BATCH && bits >= 4 {
+        let (pipe, per) = if (MIN_BATCH..=FEW).contains(&n) {
+            (&p.nf_m4[bits as usize - 3], 4)
+        } else if n >= MIN_BATCH && bits >= 4 {
             (&p.nf_mm[bits as usize - 4], NF_NV)
         } else {
             (&p.nf_mv[bits as usize - 3], 1)
@@ -251,9 +281,19 @@ impl Recorder<'_> {
         self.dispatch_raw(pipe, &bufs, bytemuck::cast_slice(&pc), m.div_ceil(64), n.div_ceil(per), 1);
     }
 
-    /// `out[i] = x[pos[i]]` for `i < n`.
-    pub fn gather_rows(&mut self, pos: &Buffer, x: &Buffer, out: &Buffer, n: u32) {
+    /// `out[r * stride + i] = x[r][pos[i]]` for `i < n`, where `x` holds `rows` rows in parts of the sizes `part`: all rows of
+    /// the first part, then those of the second, ...
+    #[allow(clippy::too_many_arguments)]
+    pub fn gather_rows(&mut self, pos: &Buffer, x: &Buffer, out: &Buffer, n: u32, rows: u32, stride: u32, part: [u32; 4]) {
+        let pc = [n, rows, stride, part[0], part[1], part[2], part[3]];
         let pipe = &self.ctx.packed_pipelines().gather_rows;
-        self.dispatch_raw(pipe, &[pos.buf, x.buf, out.buf], bytemuck::cast_slice(&[n]), n.div_ceil(256), 1, 1);
+        self.dispatch_raw(
+            pipe,
+            &[pos.buf, x.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            n.div_ceil(256),
+            rows,
+            1,
+        );
     }
 }

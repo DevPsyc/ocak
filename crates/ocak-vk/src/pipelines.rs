@@ -241,6 +241,8 @@ pub(crate) struct Pipelines {
     pub(crate) inkling_mix: PipelineBundle,
     pub(crate) inkling_ctrl: PipelineBundle,
     pub(crate) inkling_conv: PipelineBundle,
+    pub(crate) inkling_conv_log: PipelineBundle,
+    pub(crate) hist_back: PipelineBundle,
     pub(crate) inkling_attn: PipelineBundle,
     /// Tiled prefill matmul, indexed by `qmmt_index`.
     pub(crate) qmmt: Vec<PipelineBundle>,
@@ -469,6 +471,8 @@ impl Pipelines {
             &self.inkling_mix,
             &self.inkling_ctrl,
             &self.inkling_conv,
+            &self.inkling_conv_log,
+            &self.hist_back,
             &self.inkling_attn,
             &self.argmax,
         ]
@@ -1086,6 +1090,13 @@ impl Pipelines {
             )?,
             inkling_mix: bp(include_bytes!(concat!(env!("OUT_DIR"), "/inkling_mix.spv")), "inkling_mix", 4, 28)?,
             inkling_ctrl: bp(include_bytes!(concat!(env!("OUT_DIR"), "/inkling_ctrl.spv")), "inkling_ctrl", 3, 16)?,
+            inkling_conv_log: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/inkling_conv_log.spv")),
+                "inkling_conv_log",
+                6,
+                56,
+            )?,
+            hist_back: bp(include_bytes!(concat!(env!("OUT_DIR"), "/hist_back.spv")), "hist_back", 2, 16)?,
             inkling_conv: bp(include_bytes!(concat!(env!("OUT_DIR"), "/inkling_conv.spv")), "inkling_conv", 5, 48)?,
             inkling_attn: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/inkling_attn.spv")),

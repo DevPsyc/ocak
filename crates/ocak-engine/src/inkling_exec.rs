@@ -66,6 +66,29 @@ const INK_PB_VRAM_MARGIN: u64 = 512 << 20;
 /// Most layer passes recorded per queue submit during batched prefill; `SubmitPacer` lowers it as the context grows.
 const INK_LAYERS_PER_SUBMIT: usize = 4;
 
+/// Most drafted tokens per verified batch.
+const INK_DRAFTS: usize = ocak_vk::CONV_LOG as usize - 1;
+
+/// For checking drafted tokens: results of every row, and what it takes to forget the rows of rejected ones.
+struct InklingVerify {
+    /// The inputs of the convolutions, for `Recorder::hist_back`; in the order of `InklingGpuState::hists`.
+    logs: [Buffer; 4],
+    hidden: Buffer,
+    logits: Buffer,
+    ids: Buffer,
+}
+
+/// What a batch returns.
+#[derive(Clone, Copy, PartialEq)]
+enum Want {
+    /// The state of the last row.
+    Last(Out),
+    /// The best token of every row.
+    Tokens,
+    /// The logits of every row.
+    Logits,
+}
+
 /// Activation buffers for batched prefill, sized for `pb` tokens. Multi-part buffers are
 /// laid out part-major ([part][pb][dim]) so every part is a contiguous token batch.
 struct InklingBatch {
@@ -351,6 +374,9 @@ pub struct InklingExec {
     /// Batched-prefill buffers, allocated on first use (None if allocation failed).
     batch: Option<InklingBatch>,
     batch_tried: bool,
+    verify: Option<InklingVerify>,
+    /// Row of the last verified batch that the next one continues after, if not the last.
+    go_back: Option<usize>,
     /// Batched-prefill chunk size (tokens), chosen at load from free VRAM.
     pb: usize,
     hidden: Vec<f32>,
@@ -1221,6 +1247,8 @@ impl InklingExec {
             gpu_pipe,
             batch: None,
             batch_tried: false,
+            verify: None,
+            go_back: None,
             pb,
             hidden: vec![0f32; n_embd],
             logits: vec![0f32; n_vocab_unpadded],
@@ -2411,6 +2439,7 @@ impl InklingExec {
         nb: usize,
         blk_count: &mut u32,
         loop_idx: Option<usize>,
+        verify: Option<&InklingVerify>,
     ) {
         let p = &self.phys[ip];
         let gph = &gp.phys[ip];
@@ -2418,6 +2447,8 @@ impl InklingExec {
         let hd = self.head_dim as u32;
         let kv_dim = gp.kv_dim as u32;
         let nh_hist = (self.n_conv - 1) as u32;
+        // Log `i` of `InklingVerify::logs` for this layer.
+        let log = |i: usize, n_ch: u32| verify.map(|v| (&v.logs[i], (il as u32 * n_ch * (nh_hist + ocak_vk::CONV_LOG)) as u64));
         let pb = self.pb as u32;
         let b = nb as u32;
         let part = (pb * ne) as u64; // floats between parts of a multi-part buffer
@@ -2621,6 +2652,7 @@ impl InklingExec {
             has_dyn,
             hd,
             b,
+            log(0, kv_dim),
         );
         rec.inkling_conv_batch(
             &bb.proj,
@@ -2640,6 +2672,7 @@ impl InklingExec {
             has_dyn,
             hd,
             b,
+            log(1, kv_dim),
         );
         rec.barrier();
 
@@ -2725,6 +2758,7 @@ impl InklingExec {
             false,
             1,
             b,
+            log(2, ne),
         );
 
         // 8. Block boundary vs residual add
@@ -2947,6 +2981,7 @@ impl InklingExec {
             false,
             1,
             b,
+            log(3, ne),
         );
         rec.barrier();
         rec.add(&bb.cur, 0, &bb.ffn_inp, 0, n);
@@ -2954,8 +2989,19 @@ impl InklingExec {
     }
 
     /// Batched GPU prefill of up to `pb` tokens at positions pos0..
-    fn forward_batch_gpu(&mut self, chunk: &[u32], pos0: usize, out: Out) -> Result<(), EngineError> {
+    fn forward_batch_gpu(&mut self, chunk: &[u32], pos0: usize, want: Want) -> Result<(Vec<u32>, Vec<f32>), EngineError> {
         let nb = chunk.len();
+        let (out, rows) = match want {
+            Want::Last(out) => (out, None),
+            _ => (
+                Out {
+                    logits: false,
+                    hidden: false,
+                },
+                self.verify.as_ref(),
+            ),
+        };
+        let go_back = self.go_back.take();
         let ne = self.n_embd;
         let te = self.gguf.tensor(&self.tok_embd_name).unwrap();
         let rb = self.tok_embd_ty.row_bytes(ne).unwrap();
@@ -2976,15 +3022,16 @@ impl InklingExec {
         c.upload(&bb.cur, 0, bytemuck::cast_slice(&emb)).map_err(be)?;
         let mut rec = c.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
         rec.set_defer_barriers(true);
+        self.record_go_back(&mut rec, gp, go_back);
         rec.rms_norm_batch(&bb.cur, 0, &gp.tok_norm, 0, &bb.cur, 0, ne32, self.eps, b);
         rec.barrier();
         let mut blk_count = 0u32;
         let mut passes_recorded = 0usize;
         macro_rules! layer {
             ($il:expr, $ip:expr, $loop_idx:expr) => {{
-                self.record_layer_gpu_batch(&mut rec, gp, bb, $il, $ip, pos0, nb, &mut blk_count, $loop_idx);
+                self.record_layer_gpu_batch(&mut rec, gp, bb, $il, $ip, pos0, nb, &mut blk_count, $loop_idx, rows);
                 passes_recorded += 1;
-                if passes_recorded >= self.pacer.layers(nb, pos0 + nb) {
+                if nb > INK_DRAFTS + 1 && passes_recorded >= self.pacer.layers(nb, pos0 + nb) {
                     let t0 = std::time::Instant::now();
                     rec.finish_and_wait().map_err(be)?;
                     self.pacer.record(passes_recorded, nb, pos0 + nb, t0.elapsed());
@@ -3051,7 +3098,7 @@ impl InklingExec {
         for il in self.core_end..self.n_phys {
             layer!(il, il, None);
         }
-        if out.logits || out.hidden {
+        if out.logits || out.hidden || rows.is_some() {
             rec.inkling_mix_batch(
                 &bb.blocks_norm,
                 &bb.cur,
@@ -3066,6 +3113,34 @@ impl InklingExec {
                 b,
             );
             rec.barrier();
+        }
+        if let Some(v) = rows {
+            rec.rms_norm_batch(&bb.o_proj, 0, &gp.output_norm, 0, &v.hidden, 0, ne32, self.eps, b);
+            rec.barrier();
+            let nv = self.output_w.m as u32;
+            if let Some(pk) = &gp.packed {
+                pk.logits(&mut rec, bb.packed.as_ref(), &v.hidden, b, &v.logits, nv);
+            } else {
+                let (bo, wto) = self.output_w.gpu.as_ref().unwrap();
+                rec.qmm(*wto, bo, 0, &v.hidden, 0, &v.logits, 0, ne32, nv, b);
+                rec.barrier();
+            }
+            if want == Want::Tokens {
+                let mut ids = vec![0u32; nb];
+                for i in 0..b {
+                    rec.argmax_at(&v.logits, i as u64 * nv as u64, &v.ids, i, self.n_vocab_unpadded as u32);
+                }
+                rec.barrier();
+                rec.finish_and_read(&mut [(&v.ids, 0, bytemuck::cast_slice_mut(&mut ids))])
+                    .map_err(be)?;
+                return Ok((ids, Vec::new()));
+            }
+            let mut logits = vec![0f32; nb * nv as usize];
+            rec.finish_and_read(&mut [(&v.logits, 0, bytemuck::cast_slice_mut(&mut logits))])
+                .map_err(be)?;
+            return Ok((Vec::new(), logits));
+        }
+        if out.logits || out.hidden {
             rec.rms_norm(
                 &bb.o_proj,
                 ((nb - 1) * ne) as u64,
@@ -3080,7 +3155,7 @@ impl InklingExec {
         }
         if out.logits {
             if let Some(pk) = &gp.packed {
-                pk.logits(&mut rec, &gp.hidden_buf, &gp.logits_buf);
+                pk.logits(&mut rec, None, &gp.hidden_buf, 1, &gp.logits_buf, 0);
             } else {
                 let (bo, wto) = self.output_w.gpu.as_ref().unwrap();
                 rec.qmv(*wto, bo, 0, &gp.hidden_buf, 0, &gp.logits_buf, 0, ne32, self.output_w.m as u32);
@@ -3111,9 +3186,68 @@ impl InklingExec {
                 };
             }
         }
+        Ok((Vec::new(), Vec::new()))
+    }
+
+    /// Takes the convolution histories back to what they were after row `row` of the last verified batch.
+    fn record_go_back(&self, rec: &mut ocak_vk::Recorder<'_>, gp: &InklingGpuState, row: Option<usize>) {
+        let (Some(row), Some(v)) = (row, &self.verify) else { return };
+        let nh = (self.n_conv - 1) as u32;
+        for (log, hist) in v.logs.iter().zip(gp.hists()) {
+            rec.hist_back(log, hist, (hist.size() / 4) as u32 / nh, nh, row as u32 + 1);
+        }
+        rec.barrier();
+    }
+
+    /// Does now what the next batch would start with, for those who read the histories.
+    fn settle(&mut self) -> Result<(), EngineError> {
+        let go_back = self.go_back.take();
+        if let (Some(c), Some(gp), Some(_)) = (&self.vk, &self.gpu_pipe, go_back) {
+            let mut rec = c.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
+            self.record_go_back(&mut rec, gp, go_back);
+            rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
+        }
         Ok(())
     }
+
+    fn ensure_verify(&mut self) -> bool {
+        if self.verify.is_none() && self.gpu_pipe.is_some() && self.ensure_batch() {
+            let (Some(c), Some(gp)) = (&self.vk, &self.gpu_pipe) else {
+                return false;
+            };
+            let mk = |floats: u64| c.create_device_buffer(floats * 4).ok();
+            let nh = self.n_conv as u64 - 1;
+            let rows = INK_DRAFTS as u64 + 1;
+            self.verify = (|| {
+                let log = |hist: &Buffer| mk(hist.size() / 4 / nh * (nh + ocak_vk::CONV_LOG as u64));
+                let [k, v, attn, ffn] = gp.hists();
+                Some(InklingVerify {
+                    logs: [log(k)?, log(v)?, log(attn)?, log(ffn)?],
+                    hidden: mk(rows * self.n_embd as u64)?,
+                    logits: mk(rows * self.output_w.m as u64)?,
+                    ids: mk(rows)?,
+                })
+            })();
+        }
+        self.verify.is_some()
+    }
+
+    fn check_drafts(&mut self, tokens: &[u32], pos0: usize, want: Want) -> Result<Option<(Vec<u32>, Vec<f32>)>, EngineError> {
+        if tokens.len() > self.max_verify_drafts() + 1 || pos0 + tokens.len() > self.max_ctx || !self.ensure_verify() {
+            return Ok(None);
+        }
+        self.forward_batch_gpu(tokens, pos0, want).map(Some)
+    }
 }
+
+impl InklingGpuState {
+    /// The histories of the convolutions, [slot * channels][n_conv - 1] each.
+    fn hists(&self) -> [&Buffer; 4] {
+        [&self.k_hist, &self.v_hist, &self.attn_post_hist, &self.ffn_post_hist]
+    }
+}
+
+type Verified<T> = Option<(Vec<T>, Vec<Vec<f32>>)>;
 
 impl Executor for InklingExec {
     fn expert_cache_totals(&self) -> Option<crate::expert_cache::CacheTotals> {
@@ -3145,10 +3279,10 @@ impl Executor for InklingExec {
                 self.forward_batch_gpu(
                     chunk,
                     pos0 + off,
-                    Out {
+                    Want::Last(Out {
                         logits: is_last && out.logits,
                         hidden: is_last && out.hidden,
-                    },
+                    }),
                 )?;
                 off += chunk.len();
             }
@@ -3182,7 +3316,57 @@ impl Executor for InklingExec {
         }
     }
 
+    fn max_verify_drafts(&self) -> usize {
+        // A batch reads experts in host memory past their VRAM cache: checking drafts costs more there than it saves.
+        if self.gpu_pipe.is_some() && !self.phys.iter().any(|p| p.exps.gtt) {
+            INK_DRAFTS
+        } else {
+            0
+        }
+    }
+
+    fn reserve_verify_state(&mut self, want_drafts: usize) -> usize {
+        let drafts = want_drafts.min(self.max_verify_drafts());
+        if drafts > 0 && self.ensure_verify() {
+            drafts
+        } else {
+            0
+        }
+    }
+
+    fn forward_verify_argmax(&mut self, tokens: &[u32], pos0: usize, _pt: &[u32]) -> Result<Verified<u32>, EngineError> {
+        let r = self.check_drafts(tokens, pos0, Want::Tokens)?;
+        Ok(r.map(|(ids, _)| (ids, vec![Vec::new(); tokens.len()])))
+    }
+
+    fn forward_verify_logits(&mut self, tokens: &[u32], pos0: usize, _pt: &[u32]) -> Result<Verified<Vec<f32>>, EngineError> {
+        let Some((_, all)) = self.check_drafts(tokens, pos0, Want::Logits)? else {
+            return Ok(None);
+        };
+        let rows = all.par_chunks(self.output_w.m).map(|r| {
+            let mut r = r[..self.n_vocab_unpadded].to_vec();
+            if self.softcap > 0.0 {
+                r.iter_mut().for_each(|v| *v = self.softcap * (*v / self.softcap).tanh());
+            }
+            r
+        });
+        Ok(Some((rows.collect(), vec![Vec::new(); tokens.len()])))
+    }
+
+    fn restore_recurrent(&mut self) -> Result<(), EngineError> {
+        self.restore_recurrent_to(0)
+    }
+
+    fn restore_recurrent_to(&mut self, k: usize) -> Result<(), EngineError> {
+        if k > INK_DRAFTS || self.verify.is_none() {
+            return Err(EngineError::Backend(format!("inkling: no state after token {k}")));
+        }
+        self.go_back = Some(k);
+        Ok(())
+    }
+
     fn reset_recurrent(&mut self) -> Result<(), EngineError> {
+        self.go_back = None;
         for s in &mut self.slots {
             s.k_hist.fill(0.0);
             s.v_hist.fill(0.0);
@@ -3199,6 +3383,7 @@ impl Executor for InklingExec {
     }
 
     fn export_linear_state(&mut self) -> Result<Option<Vec<u8>>, EngineError> {
+        self.settle()?;
         let be = |e: ocak_vk::VkError| EngineError::Backend(e.to_string());
         let mut out = Vec::new();
         if let (Some(c), Some(gp)) = (&self.vk, &self.gpu_pipe) {
@@ -3224,6 +3409,7 @@ impl Executor for InklingExec {
             if data.len() != bufs.iter().map(|b| b.size() as usize).sum::<usize>() {
                 return Ok(false);
             }
+            self.go_back = None;
             let mut at = 0usize;
             for b in bufs {
                 let n = b.size() as usize;
@@ -3334,12 +3520,14 @@ impl InklingExec {
         dequantize_row(self.tok_embd_ty, row, &mut emb, self.n_embd);
 
         // Fast path: ENTIRE 48-layer looped forward pass in ONE SINGLE Vulkan vkQueueSubmit!
+        let go_back = self.go_back.take();
         if let (Some(c), Some(gp)) = (&self.vk, &self.gpu_pipe) {
             let ne = self.n_embd as u32;
             c.upload(&gp.cur, 0, bytemuck::cast_slice(&emb))
                 .map_err(|e| EngineError::Backend(e.to_string()))?;
             let mut rec = c.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
             rec.set_defer_barriers(true);
+            self.record_go_back(&mut rec, gp, go_back);
             rec.rms_norm(&gp.cur, 0, &gp.tok_norm, 0, &gp.cur, 0, ne, self.eps);
             rec.barrier();
             let mut blk_count = 0u32;
@@ -3408,7 +3596,7 @@ impl InklingExec {
             }
             if out.logits {
                 if let Some(pk) = &gp.packed {
-                    pk.logits(&mut rec, &gp.hidden_buf, &gp.logits_buf);
+                    pk.logits(&mut rec, None, &gp.hidden_buf, 1, &gp.logits_buf, 0);
                 } else {
                     let (bo, wto) = self.output_w.gpu.as_ref().unwrap();
                     rec.qmv(*wto, bo, 0, &gp.hidden_buf, 0, &gp.logits_buf, 0, ne, self.output_w.m as u32);

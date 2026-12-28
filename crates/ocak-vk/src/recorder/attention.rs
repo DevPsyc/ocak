@@ -394,11 +394,12 @@ impl<'a> Recorder<'a> {
         head_ch: u32,
     ) {
         self.inkling_conv_batch(
-            inp, inp_off, n_ch, wt, dy, dy_off, 0, hist, hist_off, out, out_off, n_ch, n_ch, n_conv, has_dyn, head_ch, 1,
+            inp, inp_off, n_ch, wt, dy, dy_off, 0, hist, hist_off, out, out_off, n_ch, n_ch, n_conv, has_dyn, head_ch, 1, None,
         );
     }
     /// Short convolution over `n_tok` consecutive tokens (rows inp_stride / dy_stride / out_stride
-    /// apart), updating the history once at the end.
+    /// apart), updating the history once at the end. For at most `CONV_LOG` tokens, `log` (`nh + CONV_LOG` floats per
+    /// channel from the offset) lets `hist_back` undo a part of them.
     pub fn inkling_conv_batch(
         &mut self,
         inp: &Buffer,
@@ -418,6 +419,7 @@ impl<'a> Recorder<'a> {
         has_dyn: bool,
         head_ch: u32,
         n_tok: u32,
+        log: Option<(&Buffer, u64)>,
     ) {
         assert!(n_conv <= 9, "inkling_conv supports n_conv <= 9");
         let pc = [
@@ -433,13 +435,43 @@ impl<'a> Recorder<'a> {
             inp_stride,
             dy_stride,
             out_stride,
+            log.map_or(0, |l| off_u32(l.1)),
+            n_conv - 1 + CONV_LOG,
         ];
+        if let Some((log, _)) = log {
+            assert!(n_tok <= CONV_LOG);
+            let bufs = [inp.buf, wt.buf, dy.buf, hist.buf, out.buf, log.buf];
+            self.dispatch_raw(
+                &self.ctx.pipelines.inkling_conv_log,
+                &bufs,
+                bytemuck::cast_slice(&pc),
+                n_ch.div_ceil(32),
+                1,
+                1,
+            );
+            return;
+        }
         self.dispatch_raw(
             &self.ctx.pipelines.inkling_conv,
             &[inp.buf, wt.buf, dy.buf, hist.buf, out.buf],
-            bytemuck::cast_slice(&pc),
+            bytemuck::cast_slice(&pc[..12]),
             n_ch.div_ceil(32),
             1,
+            1,
+        );
+    }
+
+    /// Sets `n_ch` convolution histories of `nh` inputs to what they were after `keep` tokens of the last `inkling_conv_batch`
+    /// that logged to `log`.
+    pub fn hist_back(&mut self, log: &Buffer, hist: &Buffer, n_ch: u32, nh: u32, keep: u32) {
+        let pc = [n_ch, nh, nh + CONV_LOG, keep];
+        let (gx, gy) = super::ops::groups_1d(n_ch * nh, 256);
+        self.dispatch_raw(
+            &self.ctx.pipelines.hist_back,
+            &[log.buf, hist.buf],
+            bytemuck::cast_slice(&pc),
+            gx,
+            gy,
             1,
         );
     }

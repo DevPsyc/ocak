@@ -53,7 +53,7 @@ pub(crate) struct FitQ {
 }
 
 pub(crate) async fn hf_fit(State(st): State<Arc<AppState>>, Query(q): Query<FitQ>) -> Response {
-    let ctx = q.ctx.unwrap_or(st.cfg.max_ctx).clamp(256, 1 << 24);
+    let ctx = q.ctx.unwrap_or_else(|| st.requested_ctx("", 0)).clamp(256, 1 << 24);
     blocking(move || {
         let free = st.free_mem_for_load();
         crate::hf::fit(&st, &q.repo, ctx, free)

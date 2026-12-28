@@ -22,9 +22,9 @@ struct Args {
     presets: Option<PathBuf>,
     #[arg(long, default_value_t = 120)]
     sleep_idle_seconds: u64,
-    #[arg(long, default_value_t = 16384)]
-    /// Context window per request; clamped per model to the VRAM actually free at load time
-    max_ctx: usize,
+    #[arg(long)]
+    /// Context window per request; clamped per model to the VRAM actually free at load time [default: `ctx-size` from the preset file, else 16384]
+    max_ctx: Option<usize>,
     #[arg(long, env = "OCAK_KV_PAGES")]
     /// Number of 16-token KV pages; default is twice the requested context
     kv_pages: Option<usize>,

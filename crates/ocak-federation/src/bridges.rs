@@ -119,7 +119,7 @@ impl ManagedLlamaBridge {
         if let Some(mm) = mmproj_path {
             cmd.arg("--mmproj").arg(mm);
         }
-        if let Some(c) = resolved.get("c") {
+        if let Some(c) = presets.ctx_size(model_id) {
             cmd.args(["-c", c]);
         }
         if let Some(k) = resolved.get("cache-type-k") {

@@ -256,9 +256,10 @@ pub(crate) async fn ocak_doc_estimate(State(st): State<Arc<AppState>>, Json(req)
     let context = if loaded {
         active
     } else {
+        let requested = st.requested_ctx(&entry.id, entry.n_ctx_train);
         match entry.n_ctx_train as usize {
-            0 => st.cfg.max_ctx,
-            t => t.min(st.cfg.max_ctx),
+            0 => requested,
+            t => t.min(requested),
         }
     };
     Json(json!({

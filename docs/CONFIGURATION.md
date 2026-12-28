@@ -11,7 +11,7 @@
 | `--extra-models-dir DIR` | — | A second directory to scan. |
 | `--presets FILE` | `<models-dir>/models-preset.ini` | Per-model presets (below). |
 | `--sleep-idle-seconds N` | `120` | Unload an idle model and release the GPU after N seconds (`0`: use `sleep-idle-seconds` from the preset file's `[*]` section, else 120). On an AMD APU running on battery (Linux) the default becomes 30 s; a value you set is kept. |
-| `--max-ctx N` | `16384` | Context window per request. Clamped per model to its training context and to the VRAM free at load time. |
+| `--max-ctx N` | `ctx-size` from the [preset file](#context-size), else `16384` | Context window per request, for every model. Clamped per model to its training context and to the VRAM free at load time. |
 | `--native-vision BOOL` | true | Serve vision models (Qwen3-VL, the Qwen3.5 family, Qwen4, Gemma 3, Gemma 4, Muse Glimmer: decoder + `mmproj` in the same directory) with the native engine, with image input (and audio input on Gemma 4 E2B / E4B / 12B); `false` keeps them on the llama-server bridge. See SERVER.md. Also `OCAK_NATIVE_VISION`. |
 | `--vision-max-tokens N` | 512 | Most decoder tokens one image may take (Gemma 4: at least 70; Gemma 3 and Gemma 4 12B+ at most 256). Also `OCAK_VISION_MAX_TOKENS`. |
 | `--kv-pages N` | twice the context (`1× + 16` on `<= 16 GiB` APUs) | Number of 16-token KV pages (shared by the prefix cache and concurrent requests). On AMD APUs with `<= 16 GiB` of RAM, `ocakd` defaults to one context window plus 16 pages instead of two. Also `OCAK_KV_PAGES`. |
@@ -78,6 +78,21 @@ takes its id only. The file is read when the server starts.
 When an alias is already the id or an alias of another model, that model keeps the name and the log has a warning. An
 alias in `[*]` goes to every model without its own, so it only works with one such model.
 
+### Context size
+
+`ctx-size` (or `c`) sets the context window of a model, as in llama.cpp:
+
+```ini
+[*]
+c = 16384
+
+[Qwen3.5-4B-Q4_K_M]
+ctx-size = 65536   ; 0: the context the model was trained with
+```
+
+`--max-ctx` on the command line overrides the file for every model the native engine runs. The value is clamped like
+`--max-ctx`: to the training context and to the VRAM free at load time. An invalid value is ignored with a warning.
+
 ### Draft models per model
 
 For dense models that spill to host memory, a small same-family model can speed up decoding
@@ -98,7 +113,7 @@ is counted when the server plans VRAM, and it loads before the target so it gets
 Keys Ocak's native engine uses for sampling defaults (requests override them): `temp`, `top-p`,
 `top-k`, `min-p`, `repeat-penalty`, `presence-penalty`, `frequency-penalty`. Built-in defaults:
 temperature 0.7, top-p 0.95, top-k 40, the rest off. Models served through the llama.cpp bridge
-additionally get `c`, `cache-type-k`, `cache-type-v`, `fa`, `n-gpu-layers`, `n-cpu-moe` and `ub`
+additionally get `ctx-size` (or `c`), `cache-type-k`, `cache-type-v`, `fa`, `n-gpu-layers`, `n-cpu-moe` and `ub`
 passed to `llama-server`.
 
 ## Environment variables

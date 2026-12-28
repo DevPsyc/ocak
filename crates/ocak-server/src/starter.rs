@@ -220,7 +220,7 @@ pub(crate) fn starter(st: &AppState) -> Result<Value, String> {
     let (mem, busy) = st.usual_mem();
     let dir = st.cfg.models_dirs.first();
     let disk = dir.and_then(|d| crate::hf::free_bytes(d));
-    let list: Vec<Value> = picks(st.cfg.backend, st.cfg.max_ctx, mem, disk)
+    let list: Vec<Value> = picks(st.cfg.backend, st.requested_ctx("", 0), mem, disk)
         .iter()
         .map(|p| {
             let e = p.entry;

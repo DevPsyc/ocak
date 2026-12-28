@@ -124,6 +124,8 @@ curl -fsSL https://raw.githubusercontent.com/Mechres/ocak/master/install.sh | sh
 irm https://raw.githubusercontent.com/Mechres/ocak/master/install.ps1 | iex
 ```
 
+Later, `ocak update` installs the newest release over it (`ocak update --check` only looks).
+
 Or download the `x86_64` archive for Linux (`.tar.gz`) or Windows (`.zip`) yourself from
 [GitHub Releases](https://github.com/Mechres/ocak/releases) (`SHA256SUMS.txt` is attached to each
 release). Running the prebuilt binaries only requires a Vulkan 1.3 driver (or `--backend cpu`); no

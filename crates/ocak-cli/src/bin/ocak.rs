@@ -44,9 +44,19 @@ mod run;
 mod shrink;
 #[path = "../top.rs"]
 mod top;
+#[path = "../update.rs"]
+mod update;
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Replace this `ocak` and `ocakd` with the latest release from GitHub
+    Update {
+        /// Install this release instead, e.g. v0.20.0 (an older one too)
+        version: Option<String>,
+        /// Only tell whether there is a newer release
+        #[arg(long, conflicts_with = "version")]
+        check: bool,
+    },
     /// Print live GPU/CPU/Vulkan/HIP hardware telemetry
     Hw {
         /// Also time host<->GPU and on-GPU copies on the selected Vulkan device (about 2 s, 768 MiB of memory)
@@ -672,6 +682,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 );
             }
         }
+        Cmd::Update { version, check } => update::run(version.as_deref(), check)?,
         Cmd::Shrink {
             model,
             out,

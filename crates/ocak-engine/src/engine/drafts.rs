@@ -89,7 +89,7 @@ impl NativeEngine {
             images: Vec::new(),
         };
         let _ = self.exec.set_rope_delta(0);
-        self.generate_impl(&req, Some(ctx), |_, _| true, None)
+        self.generate_impl(&req, Some(ctx), |_, _, _| true, None)
             .map(|g| self.finished(g))
             .map(|r| r.tokens)
             .unwrap_or_default()

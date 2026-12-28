@@ -97,8 +97,7 @@ too deeply, ...) is rejected with a 400 naming the construct.
 log-probability under the model's own distribution (before penalties and grammar masks) and the most likely
 alternatives, in the OpenAI `choices[].logprobs.content` shape. With `stream: true` they arrive in separate chunks with an
 empty `delta` and `logprobs.content`, sent as tokens are decoded (slightly ahead of the text a stop filter may
-hold back; on single-slot models all of them come once decoding ends). Speculative decoding is off for such a
-request.
+hold back). Speculative decoding is off for such a request.
 
 **Bridged models** (llama.cpp): `stream: true` is relayed live from llama-server's own SSE, token by token.
 

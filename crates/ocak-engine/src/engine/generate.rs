@@ -114,9 +114,16 @@ impl NativeEngine {
         *V.get_or_init(|| std::env::var("OCAK_LIVE_STATS").map_or(true, |v| v != "0"))
     }
 
-    pub fn generate<F>(&mut self, req: &GenRequest, on_chunk: F) -> Result<GenResult, EngineError>
+    pub fn generate<F>(&mut self, req: &GenRequest, mut on_chunk: F) -> Result<GenResult, EngineError>
     where
         F: FnMut(u32, &str) -> bool,
+    {
+        self.generate_to_end(req, |t, p, _| on_chunk(t, p))
+    }
+
+    fn generate_to_end<F>(&mut self, req: &GenRequest, on_chunk: F) -> Result<GenResult, EngineError>
+    where
+        F: FnMut(u32, &str, &[TokenLogprob]) -> bool,
     {
         // Slots opened earlier may have left a RoPE offset behind.
         let _ = self.exec.set_rope_delta(0);
@@ -132,12 +139,13 @@ impl NativeEngine {
     /// arriving during a long answer does not wait for its end. Nothing is evaluated again and the output does not
     /// change. Only for models where `can_hand_over` is true; others, and requests with images
     /// where slots do not take them (`needs_solo`), run to the end.
+    /// `on_chunk` also gets the log-probabilities recorded so far.
     pub fn generate_yielding<F>(&mut self, req: &GenRequest, on_chunk: F, yield_now: &dyn Fn() -> bool) -> Result<Generated, EngineError>
     where
-        F: FnMut(u32, &str) -> bool,
+        F: FnMut(u32, &str, &[TokenLogprob]) -> bool,
     {
         if !self.can_hand_over() || (!req.images.is_empty() && !self.linear_image_reuse()) {
-            return self.generate(req, on_chunk).map(Generated::Done);
+            return self.generate_to_end(req, on_chunk).map(Generated::Done);
         }
         // Slots opened earlier may have left a RoPE offset behind.
         let _ = self.exec.set_rope_delta(0);
@@ -191,7 +199,7 @@ impl NativeEngine {
         yield_now: &dyn Fn() -> bool,
     ) -> Result<Generated, EngineError>
     where
-        F: FnMut(u32, &str) -> bool,
+        F: FnMut(u32, &str, &[TokenLogprob]) -> bool,
     {
         let _ = self.exec.set_rope_delta(0);
         if let Some(id) = slot.rec_slot.take() {
@@ -295,7 +303,7 @@ impl NativeEngine {
         yield_now: Option<&dyn Fn() -> bool>,
     ) -> Result<Generated, EngineError>
     where
-        F: FnMut(u32, &str) -> bool,
+        F: FnMut(u32, &str, &[TokenLogprob]) -> bool,
     {
         let r = self.generate_impl_inner(req, prompt_tokens, on_chunk, yield_now);
         self.end_solo_lease();
@@ -310,7 +318,7 @@ impl NativeEngine {
         yield_now: Option<&dyn Fn() -> bool>,
     ) -> Result<Generated, EngineError>
     where
-        F: FnMut(u32, &str) -> bool,
+        F: FnMut(u32, &str, &[TokenLogprob]) -> bool,
     {
         let mut tokens = match prompt_tokens {
             Some(t) => t.to_vec(),
@@ -651,7 +659,7 @@ impl NativeEngine {
         yield_now: Option<&dyn Fn() -> bool>,
     ) -> Result<Generated, EngineError>
     where
-        F: FnMut(u32, &str) -> bool,
+        F: FnMut(u32, &str, &[TokenLogprob]) -> bool,
     {
         let SoloState {
             mut tokens,
@@ -855,11 +863,11 @@ impl NativeEngine {
             let (emit, stopped) = stopf.push(&piece);
             full_text.push_str(&emit);
             if stopped {
-                let _ = on_chunk(next_tok, &emit);
+                let _ = on_chunk(next_tok, &emit, &lp_out);
                 finish = FinishReason::Stop;
                 break;
             }
-            if !on_chunk(next_tok, &emit) {
+            if !on_chunk(next_tok, &emit, &lp_out) {
                 finish = FinishReason::Cancelled;
                 break;
             }
@@ -1156,9 +1164,9 @@ impl NativeEngine {
                                 let (emit, stopped) = stopf.push(&p2);
                                 full_text.push_str(&emit);
                                 let early = if stopped {
-                                    let _ = on_chunk(dt, &emit);
+                                    let _ = on_chunk(dt, &emit, &lp_out);
                                     Some(FinishReason::Stop)
-                                } else if !on_chunk(dt, &emit) {
+                                } else if !on_chunk(dt, &emit, &lp_out) {
                                     Some(FinishReason::Cancelled)
                                 } else {
                                     None
@@ -1360,11 +1368,11 @@ impl NativeEngine {
                                     let (emit, stopped) = stopf.push(&p2);
                                     full_text.push_str(&emit);
                                     if stopped {
-                                        let _ = on_chunk(dt, &emit);
+                                        let _ = on_chunk(dt, &emit, &lp_out);
                                         finish = FinishReason::Stop;
                                         break;
                                     }
-                                    if !on_chunk(dt, &emit) {
+                                    if !on_chunk(dt, &emit, &lp_out) {
                                         finish = FinishReason::Cancelled;
                                         break;
                                     }
@@ -1452,11 +1460,11 @@ impl NativeEngine {
                                 let (emit, stopped) = stopf.push(&p2);
                                 full_text.push_str(&emit);
                                 if stopped {
-                                    let _ = on_chunk(dt, &emit);
+                                    let _ = on_chunk(dt, &emit, &lp_out);
                                     finish = FinishReason::Stop;
                                     break;
                                 }
-                                if !on_chunk(dt, &emit) {
+                                if !on_chunk(dt, &emit, &lp_out) {
                                     finish = FinishReason::Cancelled;
                                     break;
                                 }
@@ -1621,7 +1629,7 @@ impl NativeEngine {
             tail.push_str(&stopf.flush());
             if !tail.is_empty() {
                 full_text.push_str(&tail);
-                let _ = on_chunk(0, &tail);
+                let _ = on_chunk(0, &tail, &lp_out);
             }
         }
 

@@ -637,7 +637,7 @@ fn nan_output_is_an_error_hip() {
 fn server_reply_ends_with_the_context() {
     let (mut e, req) = lone_request(Model::tiny(), BackendKind::CpuAvx2);
     let mut n = 0;
-    let on_chunk = |_: u32, _: &str| {
+    let on_chunk = |_: u32, _: &str, _: &[ocak_engine::TokenLogprob]| {
         n += 1;
         n < 400
     };
@@ -645,6 +645,28 @@ fn server_reply_ends_with_the_context() {
         panic!("moved to a slot");
     };
     assert_eq!(r.finish_reason, FinishReason::Length, "{} tokens", r.tokens.len());
+}
+
+/// Log-probabilities reach a streaming client with their tokens, not after the last one.
+#[test]
+fn log_probabilities_come_with_the_tokens() {
+    let (mut e, req) = lone_request(Model::tiny(), BackendKind::CpuAvx2);
+    let req = GenRequest {
+        max_tokens: 20,
+        logprobs: Some(1),
+        ..req
+    };
+    let mut tokens = Vec::new();
+    let on_chunk = |t: u32, _: &str, lps: &[ocak_engine::TokenLogprob]| {
+        tokens.push(t);
+        assert_eq!(lps.iter().map(|l| l.token).collect::<Vec<_>>(), tokens);
+        true
+    };
+    assert!(matches!(
+        e.generate_yielding(&req, on_chunk, &|| false).unwrap(),
+        Generated::Done(_)
+    ));
+    assert_eq!(tokens.len(), 20);
 }
 
 /// The limit ends a reasoning block with the model's own tag, on the single-request path and in a slot.

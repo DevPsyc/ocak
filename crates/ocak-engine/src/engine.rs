@@ -1193,7 +1193,7 @@ impl NativeEngine {
         };
         let _ = self.exec.set_rope_delta(0);
         self.kept_logits = Some(Vec::new());
-        let r = self.generate_impl(&req, Some(tokens), |_, _| true, None);
+        let r = self.generate_impl(&req, Some(tokens), |_, _, _| true, None);
         let logits = self.kept_logits.take().unwrap_or_default();
         r?;
         Ok(logits)

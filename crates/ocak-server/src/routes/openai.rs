@@ -356,20 +356,22 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     }
     let tool_defs = tool_choice.filter(all_tools);
     let has_tools = !tool_defs.is_empty();
-    let json_mode = req
-        .response_format
-        .as_ref()
-        .and_then(|v| v.get("type"))
-        .and_then(|v| v.as_str())
-        .map(|t| t == "json_object" || t == "json_schema")
-        .unwrap_or(false);
+    let response_format = match req.response_format.as_ref() {
+        None => None,
+        Some(rf) => match rf.get("type").and_then(Value::as_str) {
+            Some(t @ ("text" | "json_object" | "json_schema")) => Some(t),
+            _ => {
+                return oai_error(
+                    StatusCode::BAD_REQUEST,
+                    "response_format.type must be text, json_object or json_schema",
+                )
+            }
+        },
+    };
+    let json_mode = matches!(response_format, Some("json_object" | "json_schema"));
     // `response_format: {"type": "json_schema", "json_schema": {"schema": {...}}}` constrains the
     // output to the schema; a schema the compiler cannot express is a 400, not silently ignored.
-    let json_schema = match req
-        .response_format
-        .as_ref()
-        .filter(|v| v.get("type").and_then(|t| t.as_str()) == Some("json_schema"))
-    {
+    let json_schema = match req.response_format.as_ref().filter(|_| response_format == Some("json_schema")) {
         Some(rf) => match rf.pointer("/json_schema/schema") {
             Some(schema) => {
                 // Compiling a schema (NFA -> DFA) is CPU work: off the async workers. The compiled DFA is cached, so

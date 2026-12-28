@@ -1080,7 +1080,19 @@ fn parse_keyed_call(body: &str, tag: &str, tools: &[ToolDef], id_prefix: &str) -
         // A model that answers in the JSON layout anyway.
         return parse_call_json(body, id_prefix);
     }
+    let id = format!("{id_prefix}{}", &Uuid::new_v4().simple().to_string()[..16]);
     let first = body.find(&k_open).unwrap_or(body.len());
+    if let Some(at) = body[..first].find('{') {
+        // `NAME{"key": value}`, which Xing writes now and then.
+        let name = body[..at].trim();
+        let args = serde_json::from_str::<serde_json::Map<String, Value>>(&body[at..]).ok()?;
+        let ok = !name.is_empty() && !name.contains(char::is_whitespace) && !name.contains('<');
+        return ok.then(|| ParsedToolCall {
+            id,
+            name: name.to_string(),
+            arguments: Value::Object(args),
+        });
+    }
     let name = body[..first].trim();
     if name.is_empty() || name.contains(char::is_whitespace) || name.contains('<') {
         return None;
@@ -1105,7 +1117,6 @@ fn parse_keyed_call(body: &str, tag: &str, tools: &[ToolDef], id_prefix: &str) -
     if !rest.trim().is_empty() {
         return None;
     }
-    let id = format!("{id_prefix}{}", &Uuid::new_v4().simple().to_string()[..16]);
     Some(ParsedToolCall {
         id,
         name: name.to_string(),
@@ -2363,6 +2374,19 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].arguments, json!({"x": [1, 2]}));
         assert_eq!(calls[1].arguments, json!({}));
+        // The arguments as JSON right after the name (IQ3 file, 2026-12-28).
+        let (_, calls) = parse_tool_calls(
+            "<tool_call>bash{\"command\": \"ls {a,b}\"}</tool_call>",
+            "call_",
+            ToolDialect::Xing,
+            &bash_tool(),
+        );
+        assert_eq!(
+            (calls[0].name.as_str(), &calls[0].arguments),
+            ("bash", &json!({"command": "ls {a,b}"}))
+        );
+        let cut = "<tool_call>bash{\"command\": </tool_call>";
+        assert!(parse_tool_calls(cut, "call_", ToolDialect::Xing, &bash_tool()).1.is_empty());
         // A broken body stays text.
         let bad = "<tool_call>bash<param_key>command</param_key><param_value>ls</tool_call>";
         let (clean, calls) = parse_tool_calls(bad, "call_", ToolDialect::Xing, &bash_tool());

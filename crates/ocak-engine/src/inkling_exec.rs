@@ -12,6 +12,7 @@ use ocak_vk::{Buffer, VkContext, WType};
 use rayon::prelude::*;
 use std::sync::Arc;
 
+use crate::neutrino::draft::DraftHead;
 use crate::neutrino::{
     self,
     gpu::{GpuPacked, Inputs, Layer, Scratch},
@@ -377,6 +378,10 @@ pub struct InklingExec {
     verify: Option<InklingVerify>,
     /// Row of the last verified batch that the next one continues after, if not the last.
     go_back: Option<usize>,
+    /// Neutrino-2's own, if its file is beside the model.
+    head: Option<DraftHead>,
+    /// The batch is too far before the end of the prompt for the draft head.
+    far_back: bool,
     /// Batched-prefill chunk size (tokens), chosen at load from free VRAM.
     pb: usize,
     hidden: Vec<f32>,
@@ -1197,6 +1202,15 @@ impl InklingExec {
             }
         }
 
+        let head = match (&vk, &gpu_pipe, n_passes) {
+            (Some(c), Some(gp), 3) if gp.packed.is_some() => {
+                let per_tok = batch_floats_per_token(&phys, n_embd, gp.kv_dim, head_dim, n_expert, n_expert_used, n_ff_exp);
+                let span = core_end - core_start;
+                let taps = [core_start + span, core_start + 2 * span, core_start + 3 * span, n_slot];
+                load_draft_head(c, &g, n_embd, n_vocab_unpadded, taps, pb, max_ctx, 4 * (per_tok * pb) as u64)
+            }
+            _ => None,
+        };
         let expert_trace = ExpertTrace::from_env(&vk, n_slot, n_expert_used);
         Ok(Self {
             gguf: g,
@@ -1249,6 +1263,8 @@ impl InklingExec {
             batch_tried: false,
             verify: None,
             go_back: None,
+            head,
+            far_back: false,
             pb,
             hidden: vec![0f32; n_embd],
             logits: vec![0f32; n_vocab_unpadded],
@@ -2206,6 +2222,56 @@ fn expert_stage_bytes(g: &GgufFile, phys: &[PhysLayer]) -> u64 {
 }
 
 /// GPU-usable memory currently free, minus the safety margin (None when the driver reports no figure).
+/// The draft head in the file beside the model, if the VRAM has room for it next to the `batch` bytes of the prompt's buffers.
+fn load_draft_head(
+    c: &Arc<VkContext>,
+    model: &GgufFile,
+    n_embd: usize,
+    n_vocab: usize,
+    taps: [usize; 4],
+    pb: usize,
+    max_ctx: usize,
+    batch: u64,
+) -> Option<DraftHead> {
+    if std::env::var("OCAK_DFLASH").is_ok_and(|v| v == "0") {
+        return None;
+    }
+    let path = match std::env::var_os("OCAK_DFLASH_MODEL") {
+        Some(p) => p.into(),
+        None => crate::drafter::find(&model.path)?,
+    };
+    let g = match GgufFile::open(&path) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("ocak: draft head {} not used: {e}", path.display());
+            return None;
+        }
+    };
+    if !crate::neutrino::draft::is_draft_head(&g, n_embd) {
+        return None;
+    }
+    let need = DraftHead::bytes(&g, pb);
+    let free = vram_free_after_margin(c).map_or(u64::MAX, |f| f.saturating_sub(batch));
+    if free < need {
+        eprintln!(
+            "ocak: draft head not used: it needs {} MiB of VRAM, {} MiB are left",
+            need >> 20,
+            free >> 20
+        );
+        return None;
+    }
+    match DraftHead::new(Arc::clone(c), &g, n_embd, n_vocab, taps, pb, max_ctx) {
+        Ok(h) => {
+            eprintln!("ocak: draft head attached ({} tokens per step, {} MiB)", h.drafts(), need >> 20);
+            Some(h)
+        }
+        Err(e) => {
+            eprintln!("ocak: draft head {} not used: {e}", path.display());
+            None
+        }
+    }
+}
+
 fn vram_free_after_margin(ctx: &VkContext) -> Option<u64> {
     Some(crate::gpu_mem::free_vram(ctx)?.saturating_sub(INK_PB_VRAM_MARGIN))
 }
@@ -3062,6 +3128,9 @@ impl InklingExec {
                     );
                 }
                 rec.copy(&bb.cur, 0, &bb.bank_out, 0, n);
+                if let Some(h) = self.head.as_ref().filter(|_| !self.far_back) {
+                    h.tap(&mut rec, pass - 1, &bb.cur, b);
+                }
                 rec.barrier();
                 rec.copy(&bb.prelude_cur, 0, &bb.cur, 0, n);
                 rec.barrier();
@@ -3095,10 +3164,15 @@ impl InklingExec {
                 }
             }
         }
+        let drafting = self.head.is_some() && !self.far_back;
+        if let Some(h) = self.head.as_ref().filter(|_| drafting) {
+            h.tap(&mut rec, self.n_passes - 1, &bb.cur, b);
+            rec.barrier();
+        }
         for il in self.core_end..self.n_phys {
             layer!(il, il, None);
         }
-        if out.logits || out.hidden || rows.is_some() {
+        if out.logits || out.hidden || rows.is_some() || drafting {
             rec.inkling_mix_batch(
                 &bb.blocks_norm,
                 &bb.cur,
@@ -3114,9 +3188,15 @@ impl InklingExec {
             );
             rec.barrier();
         }
-        if let Some(v) = rows {
-            rec.rms_norm_batch(&bb.o_proj, 0, &gp.output_norm, 0, &v.hidden, 0, ne32, self.eps, b);
+        if rows.is_some() || drafting {
+            let states = rows.map_or(&bb.x_moe, |v| &v.hidden);
+            rec.rms_norm_batch(&bb.o_proj, 0, &gp.output_norm, 0, states, 0, ne32, self.eps, b);
             rec.barrier();
+            if let Some(h) = self.head.as_mut().filter(|_| drafting) {
+                h.record_context(&mut rec, states, pos0, nb);
+            }
+        }
+        if let Some(v) = rows {
             let nv = self.output_w.m as u32;
             if let Some(pk) = &gp.packed {
                 pk.logits(&mut rec, bb.packed.as_ref(), &v.hidden, b, &v.logits, nv);
@@ -3189,6 +3269,16 @@ impl InklingExec {
         Ok((Vec::new(), Vec::new()))
     }
 
+    /// The row of `token` in the embedding table, which stays in host memory.
+    fn embedding(&self, token: u32) -> Vec<f32> {
+        let te = self.gguf.tensor(&self.tok_embd_name).unwrap();
+        let rb = self.tok_embd_ty.row_bytes(self.n_embd).unwrap();
+        let row = &self.gguf.tensor_data(te)[token as usize * rb..(token as usize + 1) * rb];
+        let mut out = vec![0f32; self.n_embd];
+        dequantize_row(self.tok_embd_ty, row, &mut out, self.n_embd);
+        out
+    }
+
     /// Takes the convolution histories back to what they were after row `row` of the last verified batch.
     fn record_go_back(&self, rec: &mut ocak_vk::Recorder<'_>, gp: &InklingGpuState, row: Option<usize>) {
         let (Some(row), Some(v)) = (row, &self.verify) else { return };
@@ -3236,6 +3326,7 @@ impl InklingExec {
         if tokens.len() > self.max_verify_drafts() + 1 || pos0 + tokens.len() > self.max_ctx || !self.ensure_verify() {
             return Ok(None);
         }
+        self.far_back = false;
         self.forward_batch_gpu(tokens, pos0, want).map(Some)
     }
 }
@@ -3276,6 +3367,7 @@ impl Executor for InklingExec {
                 let rows = self.pacer.rows(self.pb, pos0 + off);
                 let chunk = &tokens[off..(off + rows).min(tokens.len())];
                 let is_last = off + chunk.len() == tokens.len();
+                self.far_back = self.head.as_ref().is_some_and(|h| off + chunk.len() + h.reach() < tokens.len());
                 self.forward_batch_gpu(
                     chunk,
                     pos0 + off,
@@ -3353,6 +3445,21 @@ impl Executor for InklingExec {
         Ok(Some((rows.collect(), vec![Vec::new(); tokens.len()])))
     }
 
+    fn self_drafts(&self) -> usize {
+        self.head.as_ref().map_or(0, |h| h.drafts())
+    }
+
+    fn copies_beside_self_drafts(&self) -> bool {
+        true
+    }
+
+    fn self_draft(&mut self, token: u32, pos: usize, n: usize, _pt: &[u32]) -> Result<Vec<u32>, EngineError> {
+        let Some(h) = &self.head else {
+            return Ok(Vec::new());
+        };
+        h.draft(&self.embedding(token), pos, n)
+    }
+
     fn restore_recurrent(&mut self) -> Result<(), EngineError> {
         self.restore_recurrent_to(0)
     }
@@ -3362,6 +3469,9 @@ impl Executor for InklingExec {
             return Err(EngineError::Backend(format!("inkling: no state after token {k}")));
         }
         self.go_back = Some(k);
+        if let Some(h) = &mut self.head {
+            h.go_back(k);
+        }
         Ok(())
     }
 
@@ -3512,12 +3622,7 @@ impl InklingExec {
         let tau = 1.0 + self.log_scale_alpha * (((pos as f32 + 1.0) / self.log_scale_floor).max(1.0)).ln();
         self.print_expert_stats();
 
-        // Token embedding
-        let te = self.gguf.tensor(&self.tok_embd_name).unwrap();
-        let rb = self.tok_embd_ty.row_bytes(self.n_embd).unwrap();
-        let row = &self.gguf.tensor_data(te)[token as usize * rb..(token as usize + 1) * rb];
-        let mut emb = vec![0f32; self.n_embd];
-        dequantize_row(self.tok_embd_ty, row, &mut emb, self.n_embd);
+        let emb = self.embedding(token);
 
         // Fast path: ENTIRE 48-layer looped forward pass in ONE SINGLE Vulkan vkQueueSubmit!
         let go_back = self.go_back.take();
@@ -3551,6 +3656,9 @@ impl InklingExec {
                         rec.copy(&gp.blocks_norm, (bank_start * ne) as u64, &gp.bank_norm, 0, bank_count * ne);
                     }
                     rec.copy(&gp.cur, 0, &gp.bank_out, 0, ne);
+                    if let Some(h) = &self.head {
+                        h.tap(&mut rec, pass - 1, &gp.cur, 1);
+                    }
                     rec.barrier();
                     rec.copy(&gp.prelude_cur, 0, &gp.cur, 0, ne);
                     rec.barrier();
@@ -3583,16 +3691,23 @@ impl InklingExec {
             }
 
             // Postlude: core_end..n_phys
+            if let Some(h) = &self.head {
+                h.tap(&mut rec, self.n_passes - 1, &gp.cur, 1);
+                rec.barrier();
+            }
             for il in self.core_end..self.n_phys {
                 self.record_layer_gpu(&mut rec, gp, il, il, pos, tau, &mut blk_count, None);
             }
 
             // Output mix + norm + lm_head
-            if out.logits || out.hidden {
+            if out.logits || out.hidden || self.head.is_some() {
                 rec.inkling_mix(&gp.blocks_norm, &gp.cur, &gp.output_res_query, &gp.o_proj, ne, 0, blk_count, 1);
                 rec.barrier();
                 rec.rms_norm(&gp.o_proj, 0, &gp.output_norm, 0, &gp.hidden_buf, 0, ne, self.eps);
                 rec.barrier();
+                if let Some(h) = self.head.as_mut() {
+                    h.record_context(&mut rec, &gp.hidden_buf, pos, 1);
+                }
             }
             if out.logits {
                 if let Some(pk) = &gp.packed {
@@ -3718,5 +3833,45 @@ impl InklingExec {
             }
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Checked drafts give the logits of single steps, also after going back to any of them.
+    #[test]
+    #[ignore = "manual: needs OCAK_TEST_INKLING, a model whose experts fit in VRAM"]
+    fn drafts_match_single_steps_bitwise() {
+        let g = Arc::new(GgufFile::open(std::env::var("OCAK_TEST_INKLING").unwrap()).unwrap());
+        let mut e = InklingExec::new(g, true, 4096, 0).unwrap();
+        assert_eq!(e.reserve_verify_state(INK_DRAFTS), INK_DRAFTS);
+        let out = Out {
+            logits: true,
+            hidden: false,
+        };
+        let ids: Vec<u32> = (0..620u32).map(|i| 1000 + i * 7919 % 50000).collect();
+        let (prompt, next) = ids.split_at(600);
+        e.reset_recurrent().unwrap();
+        e.forward_batch(prompt, 0, &[], out).unwrap();
+        let start = e.export_linear_state().unwrap().unwrap();
+        let mut steps = Vec::new();
+        for (i, &t) in next.iter().enumerate() {
+            e.forward(t, 600 + i, &[], out).unwrap();
+            steps.push(e.logits().to_vec());
+        }
+        for n in 1..=INK_DRAFTS + 1 {
+            for keep in 0..n {
+                assert!(e.import_linear_state(&start).unwrap());
+                let mut toks = next[..n].to_vec();
+                toks[keep + 1..].fill(1234);
+                let (rows, _) = e.forward_verify_logits(&toks, 600, &[]).unwrap().unwrap();
+                assert!(rows[..=keep] == steps[..=keep], "{n} tokens");
+                e.restore_recurrent_to(keep).unwrap();
+                e.forward(next[keep + 1], 601 + keep, &[], out).unwrap();
+                assert!(e.logits() == steps[keep + 1], "{n} tokens, back to {keep}");
+            }
+        }
     }
 }

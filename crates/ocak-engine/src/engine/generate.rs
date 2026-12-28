@@ -938,12 +938,13 @@ impl NativeEngine {
             #[cfg(not(feature = "vulkan"))]
             let dflash_wants = false;
             // A copied passage: drafts from prompt lookup cost nothing and are nearly always right.
-            let copying = use_dflash && use_lookup && self.prompt_lookup && lk_cool == 0 && {
+            let copies = use_dflash || (use_self && self.exec.copies_beside_self_drafts());
+            let copying = copies && use_lookup && self.prompt_lookup && lk_cool == 0 && {
                 let len = lookup_draft(&tokens, 1).1;
                 len >= COPY_MATCH && self.lookup_gate.worth(len)
             };
             let dflash_now = dflash_wants && !copying;
-            let self_now = use_self && (self_always || self.self_gate.draft_now());
+            let self_now = use_self && !copying && (self_always || self.self_gate.draft_now());
             let drafter_now = dflash_now || self_now;
             let lookup_now = use_lookup && !use_mtp && (self.prompt_lookup || use_draft || drafter_now) && {
                 if drafter_now {
@@ -1234,7 +1235,7 @@ impl NativeEngine {
                                 let secs = t_step.elapsed().as_secs_f64();
                                 if self_now {
                                     self.self_gate.drafted_step(secs, acc + 1);
-                                } else {
+                                } else if !copying {
                                     self.self_gate.plain_step(secs, acc + 1);
                                 }
                             }

@@ -7,7 +7,8 @@ the included Rust crates.
 
 The kernels for Neutrino-2's packed weights (`trellis_mm.comp`, `nf_mm.comp` and `packed_rot.comp` in
 `crates/ocak-vk/shaders`, and `crates/ocak-cpu/src/packed.rs`) follow the file format and the shaders of
-https://github.com/danslo/neutrino2-vulkan.
+https://github.com/danslo/neutrino2-vulkan, and so does the draft head
+(`crates/ocak-engine/src/neutrino/draft.rs`).
 
 ```text
 MIT License

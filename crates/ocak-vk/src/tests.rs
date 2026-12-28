@@ -4673,9 +4673,9 @@ fn packed_matrices_match_cpu() {
     let states = packed::expand_codebook(&codebook);
     let b_codebook = up(&codebook);
 
-    // Trellis: 6 matrices of all rates; 40 tokens with 2 experts each, most of them the first.
+    // Trellis: 6 matrices of all rates; tokens with 2 experts each, most of them the first.
     let (n_exp, n_used, m) = (6usize, 2usize, 96usize);
-    for (k, x_div) in [(2304usize, n_used), (1152, 1)] {
+    for (k, x_div, batch) in [(2304usize, n_used, 40usize), (1152, 1, 40), (2304, n_used, 7), (1152, 1, 4)] {
         let tiles = k / packed::TILE;
         let input = PackedInput::pick(k, 9, true).unwrap();
         let (mut words, mut index) = (Vec::new(), Vec::new());
@@ -4687,7 +4687,6 @@ fn packed_matrices_match_cpu() {
         let scale: Vec<f32> = (0..n_exp * m).map(|_| 0.01 + (r() % 100) as f32 * 1e-4).collect();
         let sign: Vec<f32> = (0..k).map(|_| if r() % 2 == 0 { 1.0 } else { -1.0 }).collect();
         let q = order(9);
-        let batch = 40usize;
         let ids: Vec<u32> = (0..batch).flat_map(|t| [0, 1 + (t % (n_exp - 1)) as u32]).collect();
         let n = batch * n_used;
         let x: Vec<f32> = (0..n / x_div * k).map(|_| (r() % 2001) as f32 / 1000.0 - 1.0).collect();
@@ -4712,14 +4711,14 @@ fn packed_matrices_match_cpu() {
         let (bx, bs, bq, bids) = (up(&bits(&x)), up(&bits(&sign)), up(&bits(&q)), up(&ids));
         let by = up(&vec![0; n / x_div * input.words() as usize]);
         let blist = up(&vec![0; n_exp * (batch + 1)]);
-        let work = Recorder::max_moe_tiles(n as u32, n_exp as u32);
+        let work = Recorder::max_moe_tiles(batch as u32, n as u32, n_exp as u32);
         let btiles = up(&vec![0; work as usize]);
         let (one, many) = (up(&vec![0; n * m]), up(&vec![0; n * m]));
         let mut rec = c.try_begin().unwrap();
         rec.packed_rot(input, &bx, 0, &bs, &bq, &by, 0, (n / x_div) as u32);
         rec.moe_group(&bids, &blist, n as u32, n_exp as u32, batch as u32);
         rec.barrier();
-        rec.moe_tiles(&blist, n_exp as u32, n as u32, &btiles);
+        rec.moe_tiles(&blist, n_exp as u32, batch as u32, n as u32, &btiles);
         rec.barrier();
         rec.trellis_mv(&w, &bids, n as u32, &by, 0, x_div as u32, &one, 0, m as u32, tiles as u32);
         rec.trellis_mm(
@@ -4760,7 +4759,7 @@ fn packed_matrices_match_cpu() {
         }
         let sign: Vec<f32> = (0..k).map(|_| if r() % 2 == 0 { 1.0 } else { -1.0 }).collect();
         let q = order(nq);
-        for n in [1usize, 37] {
+        for n in [1usize, 3, 8, 37] {
             let x: Vec<f32> = (0..n * k).map(|_| (r() % 2001) as f32 / 1000.0 - 1.0).collect();
             let mut want = vec![0f32; n * m];
             for (x, out) in x.chunks(k).zip(want.chunks_mut(m)) {
@@ -4781,6 +4780,45 @@ fn packed_matrices_match_cpu() {
             rec.finish_and_wait().unwrap();
             check(&format!("nf {nb} bits, {k} columns, {n} vectors"), &out, &want);
         }
+    }
+}
+
+/// A logged convolution can go back to the state after any of its tokens, and gives the same results.
+#[test]
+fn logged_convolution_goes_back() {
+    let c = ctx();
+    let mut rng = Lcg(5);
+    let (n_ch, n_conv, n_tok) = (70u32, 4u32, CONV_LOG);
+    let nh = n_conv - 1;
+    let mut up = |n: u32| {
+        let v: Vec<f32> = (0..n).map(|_| rng.f()).collect();
+        let b = c.create_device_buffer(4 * n as u64).unwrap();
+        c.upload(&b, 0, bytemuck::cast_slice(&v)).unwrap();
+        (b, v)
+    };
+    let ((inp, _), (wt, _), (hist, start)) = (up(n_ch * n_tok), up(n_ch * n_conv), up(n_ch * nh));
+    let (log, out) = (up(n_ch * (nh + CONV_LOG)).0, up(n_ch * n_tok).0);
+    let read = |b: &Buffer| {
+        let mut v = vec![0f32; (b.size() / 4) as usize];
+        c.download(b, 0, bytemuck::cast_slice_mut(&mut v)).unwrap();
+        v
+    };
+    let run = |n: u32, log: Option<(&Buffer, u64)>| {
+        c.upload(&hist, 0, bytemuck::cast_slice(&start)).unwrap();
+        let mut rec = c.begin();
+        rec.inkling_conv_batch(
+            &inp, 0, n_ch, &wt, &inp, 0, 0, &hist, 0, &out, 0, n_ch, n_ch, n_conv, false, 1, n, log,
+        );
+        rec.finish_and_wait().unwrap();
+        (read(&hist), read(&out))
+    };
+    let plain: Vec<_> = (1..=n_tok).map(|n| run(n, None)).collect();
+    assert_eq!(run(n_tok, Some((&log, 0))), plain[n_tok as usize - 1]);
+    for keep in 1..=n_tok {
+        let mut rec = c.begin();
+        rec.hist_back(&log, &hist, n_ch, nh, keep);
+        rec.finish_and_wait().unwrap();
+        assert_eq!(read(&hist), plain[keep as usize - 1].0, "after {keep} tokens");
     }
 }
 

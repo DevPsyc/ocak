@@ -234,6 +234,10 @@ pub trait Executor: Send {
     fn self_drafts(&self) -> usize {
         0
     }
+    /// Whether copied passages go faster with drafts from the text so far than with the model's own.
+    fn copies_beside_self_drafts(&self) -> bool {
+        false
+    }
     /// Positions after `pos` that `self_draft` writes to in the KV cache; the caller provides their pages.
     fn self_draft_reach(&self) -> usize {
         0

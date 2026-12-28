@@ -2,6 +2,7 @@
 //! trellis-coded (`tb_*`), whose attention has 3 to 5-bit codes (`nf_*`), and whose output table mixes both. The kernels
 //! and the layout are in `ocak_cpu::packed`.
 
+pub(crate) mod draft;
 pub(crate) mod gpu;
 
 use crate::exec::EngineError;

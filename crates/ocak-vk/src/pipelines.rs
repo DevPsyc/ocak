@@ -243,6 +243,7 @@ pub(crate) struct Pipelines {
     pub(crate) inkling_conv: PipelineBundle,
     pub(crate) inkling_conv_log: PipelineBundle,
     pub(crate) hist_back: PipelineBundle,
+    pub(crate) tap_mix: PipelineBundle,
     pub(crate) inkling_attn: PipelineBundle,
     /// Tiled prefill matmul, indexed by `qmmt_index`.
     pub(crate) qmmt: Vec<PipelineBundle>,
@@ -473,6 +474,7 @@ impl Pipelines {
             &self.inkling_conv,
             &self.inkling_conv_log,
             &self.hist_back,
+            &self.tap_mix,
             &self.inkling_attn,
             &self.argmax,
         ]
@@ -1096,6 +1098,7 @@ impl Pipelines {
                 6,
                 56,
             )?,
+            tap_mix: bp(include_bytes!(concat!(env!("OUT_DIR"), "/tap_mix.spv")), "tap_mix", 3, 16)?,
             hist_back: bp(include_bytes!(concat!(env!("OUT_DIR"), "/hist_back.spv")), "hist_back", 2, 16)?,
             inkling_conv: bp(include_bytes!(concat!(env!("OUT_DIR"), "/inkling_conv.spv")), "inkling_conv", 5, 48)?,
             inkling_attn: bp(
@@ -1362,7 +1365,7 @@ impl Pipelines {
                 include_bytes!(concat!(env!("OUT_DIR"), "/inkling_attn_merge.spv")),
                 "inkling_attn_merge",
                 3,
-                16,
+                20,
             )?,
             mla_mha_prefill: {
                 let build = match qreg {

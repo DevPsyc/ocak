@@ -149,6 +149,7 @@ fn main() {
         "dflash_topk16",
         "gather_rows",
         "hist_back",
+        "tap_mix",
         "moe_tiles",
     ];
     let has_glslc = Command::new("glslc").arg("--version").output().is_ok();

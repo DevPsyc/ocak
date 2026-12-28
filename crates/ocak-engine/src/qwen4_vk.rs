@@ -3173,14 +3173,30 @@ impl Qwen4VkExec {
         if let Some(l) = sh {
             rec.swiglu(&b.sh_g, 0, &b.sh_u, 0, &b.sh_mid, 0, bt * l.gate_sh.m);
         }
-        rec.moe_topk_softmax_batch(&b.router, &b.top_ids, &b.top_w, n_exp, n_used, 1.0, None, bt);
+        let grouped = !multi && Self::grouped_for(e, bt);
+        let cache_bias = std::env::var("OCAK_CACHE_ROUTE_BIAS")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|&v| v.is_finite() && v >= 0.0)
+            .unwrap_or(0.30);
+        let miss_skip = std::env::var("OCAK_MISS_SKIP_THRESH")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|&v| v.is_finite() && v > 0.0)
+            .unwrap_or(0.0);
+        if (cache_bias > 0.0 || miss_skip > 0.0) && !grouped {
+            if let Some(c) = &e.cache {
+                rec.moe_topk_softmax_cecar_batch(&b.router, &b.top_ids, &b.top_w, n_exp, n_used, 1.0, &c.state, cache_bias, miss_skip, bt);
+            } else {
+                rec.moe_topk_softmax_batch(&b.router, &b.top_ids, &b.top_w, n_exp, n_used, 1.0, None, bt);
+            }
+        } else {
+            rec.moe_topk_softmax_batch(&b.router, &b.top_ids, &b.top_w, n_exp, n_used, 1.0, None, bt);
+        }
         rec.barrier();
         if let (Some((buf, _)), 1) = (&self.trace, bt) {
             rec.copy_buf_region(&b.top_ids, 0, buf, (il * 32) as u64, 32);
         }
-        // Batched multi-slot decode rows are decode-sized: they always take the cache path below, never the
-        // expert-grouped prefill path (which would copy every host-resident expert to VRAM).
-        let grouped = !multi && Self::grouped_for(e, bt);
         if grouped {
             let stage = self.stage.as_ref().filter(|_| self.copies_experts(e, bt));
             let (wg, wu, wd) = match (pre.or(stage), e.in_gtt) {

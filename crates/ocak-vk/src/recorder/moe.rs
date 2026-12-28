@@ -32,10 +32,39 @@ impl<'a> Recorder<'a> {
         batch: u32,
     ) {
         assert!(n_exp <= 256 && n_used <= n_exp, "moe_topk supports up to 256 experts");
-        let pc = [n_exp, n_used, scale.to_bits(), expert_scale.is_some() as u32];
+        let pc = [n_exp, n_used, scale.to_bits(), expert_scale.is_some() as u32, 0u32, 0u32];
         self.dispatch_raw(
             &self.ctx.pipelines.moe_topk_softmax,
             &[logits.buf, ids.buf, weights.buf, expert_scale.unwrap_or(logits).buf],
+            bytemuck::cast_slice(&pc),
+            1,
+            batch,
+            1,
+        );
+    }
+
+    /// CECAR + CASE cache-aware softmax router: biases resident experts by `cache_bias` during top-k selection,
+    /// and skips low-contribution cold experts (weight < `miss_skip`, rank >= max(4, k/2)) with zero PCIe fill.
+    /// Final renormalized weights always come from original unmodified logits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_topk_softmax_cecar_batch(
+        &mut self,
+        logits: &Buffer,
+        ids: &Buffer,
+        weights: &Buffer,
+        n_exp: u32,
+        n_used: u32,
+        scale: f32,
+        cache_state: &Buffer,
+        cache_bias: f32,
+        miss_skip: f32,
+        batch: u32,
+    ) {
+        assert!(n_exp <= 256 && n_used <= n_exp, "moe_topk supports up to 256 experts");
+        let pc = [n_exp, n_used, scale.to_bits(), 2u32, cache_bias.to_bits(), miss_skip.to_bits()];
+        self.dispatch_raw(
+            &self.ctx.pipelines.moe_topk_softmax,
+            &[logits.buf, ids.buf, weights.buf, cache_state.buf],
             bytemuck::cast_slice(&pc),
             1,
             batch,

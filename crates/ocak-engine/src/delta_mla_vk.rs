@@ -517,7 +517,7 @@ impl DeltaMlaVkExec {
             used,
             largest,
             free_vram.saturating_sub(reserve),
-            free_host.saturating_sub(1536 << 20),
+            free_host.saturating_sub(crate::gpu_mem::host_reserve(1536)),
             // GigaChat on an RX 6700 XT, against 24: decoding 5-8 % faster (a verify looks up 24 experts at once), long prompts
             // 3-4 % slower. Raon was not measured.
             env("OCAK_DELTA_MLA_CACHE_SLOTS")

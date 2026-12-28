@@ -999,6 +999,7 @@ impl Qwen4VkExec {
         };
         let room2 = stage2_room(cap);
         let vram_budget = budget_for(cap);
+        let (free_host, host_reserve) = (crate::gpu_mem::free_gtt(&ctx), crate::gpu_mem::host_reserve(1536));
         let gtt_budget = env_mb("OCAK_QWEN4_GTT_EXPERTS_MB").unwrap_or_else(|| match (&plan, &tel) {
             (Some(p), Some(t)) if t.is_apu() => {
                 let raw_extra = if crate::qwen4_exec::qwen4_raw_in_gtt() {
@@ -1017,14 +1018,9 @@ impl Qwen4VkExec {
                 } else {
                     0
                 };
-                t.gtt_total_bytes
-                    .saturating_sub(t.gtt_used_bytes)
-                    .saturating_sub((512 << 20) + mtp_gtt + raw_gtt)
+                free_host.saturating_sub(host_reserve + mtp_gtt + raw_gtt)
             }
-            (_, Some(t)) if t.gtt_total_bytes > 0 => t
-                .gtt_total_bytes
-                .saturating_sub(t.gtt_used_bytes)
-                .saturating_sub((512 << 20) + mtp_gtt),
+            (_, Some(t)) if t.gtt_total_bytes > 0 => free_host.saturating_sub(host_reserve + mtp_gtt),
             _ => crate::gpu_mem::clamp_to_host(14500 << 20),
         });
         let n_exp_total = cpu.n_expert_used().0;

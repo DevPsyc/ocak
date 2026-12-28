@@ -916,6 +916,7 @@ impl AppState {
 
     pub(crate) fn forget_native_after_device_loss(&self, guard: &mut Option<ActiveNative>, id: &str) {
         tracing::error!(model = %id, "GPU device lost; unloading the model, it reloads on the next request");
+        ocak_engine::gpu_mem::note_device_lost(); // reads the memory use, so before the engine is dropped
         *guard = None;
         *self.active_meta.write().unwrap() = None;
         self.active_max_ctx.store(0, Ordering::Relaxed);

@@ -384,11 +384,7 @@ impl NemoChonkVkExec {
             Some(t) => t.vram_total_bytes.saturating_sub(t.vram_used_bytes),
             None => crate::gpu_mem::free_vram(&ctx).unwrap_or(ctx.vram_bytes()),
         };
-        let free_gtt = match &tel {
-            Some(t) if t.gtt_total_bytes > 0 => t.gtt_total_bytes.saturating_sub(t.gtt_used_bytes),
-            // Host-visible memory elsewhere is system RAM: what is available, at most 16 GiB.
-            _ => crate::gpu_mem::clamp_to_host(16u64 << 30),
-        };
+        let free_gtt = crate::gpu_mem::free_gtt(&ctx);
         // KV caches, recurrent states, scratch buffers and output.weight are already allocated above, so 512 MiB
         // (matching Qwen4) leaves comfortable driver headroom while fitting an extra MoE layer in VRAM on 12 GB cards.
         let reserve: u64 = std::env::var("OCAK_VRAM_RESERVE_MB")
@@ -396,11 +392,7 @@ impl NemoChonkVkExec {
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(512)
             << 20;
-        let gtt_reserve: u64 = std::env::var("OCAK_GTT_RESERVE_MB")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(768)
-            << 20; // keep GTT headroom for command submission & staging
+        let gtt_reserve = crate::gpu_mem::host_reserve(768); // keep GTT headroom for command submission & staging
         let mut trunk_non_exp: u64 = 0;
         for i in 0..cfg.n_layer {
             let p = |s: &str| format!("blk.{i}.{s}");

@@ -315,14 +315,10 @@ impl NemotronHVkExec {
             Some(t) => t.vram_total_bytes.saturating_sub(t.vram_used_bytes),
             None => crate::gpu_mem::free_vram(&ctx).unwrap_or(ctx.vram_bytes()),
         };
-        let free_gtt = match &tel {
-            Some(t) if t.gtt_total_bytes > 0 => t.gtt_total_bytes.saturating_sub(t.gtt_used_bytes),
-            // Host-visible memory elsewhere is system RAM: what is available, at most 16 GiB.
-            _ => crate::gpu_mem::clamp_to_host(16u64 << 30),
-        };
+        let free_gtt = crate::gpu_mem::free_gtt(&ctx);
         let reserve = (env_usize("OCAK_VRAM_RESERVE_MB").unwrap_or(1024) as u64) << 20;
         let mut vram_left = free_vram.saturating_sub(reserve).saturating_sub(trunk);
-        let mut gtt_left = free_gtt.saturating_sub(1536 << 20);
+        let mut gtt_left = free_gtt.saturating_sub(crate::gpu_mem::host_reserve(1536));
         let mut tier = vec![2u8; moe_layers.len()];
         for (j, &bytes) in moe_bytes.iter().enumerate() {
             if bytes <= vram_left {

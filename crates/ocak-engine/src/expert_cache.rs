@@ -134,7 +134,8 @@ pub fn plan_for_host(resident_now: usize, m: &crate::config::MoeConfig, layer_by
     let with = |target| plan(true, target, layer_bytes.len(), resident_now, m.n_expert, m.n_used, None);
     // A bigger cache moves more layers to host memory. Running out of it loses the device, so some is left for other
     // programs, a draft head and what the driver evicts from VRAM.
-    let fits = |&(resident, _): &(usize, usize)| layer_bytes[resident..].iter().sum::<u64>() + (1536 << 20) <= free_host;
+    let fits =
+        |&(resident, _): &(usize, usize)| layer_bytes[resident..].iter().sum::<u64>() + crate::gpu_mem::host_reserve(1536) <= free_host;
     TARGETS_256
         .into_iter()
         .filter(|_| m.n_expert >= 256)

@@ -144,6 +144,25 @@ pub trait Executor: Send {
         }
         Ok(())
     }
+    /// Processes `tokens` from `pos0` on and calls `f(pos, logits)` for every one of them, in order. The default runs them
+    /// one at a time; `VkExec` runs them at prefill speed.
+    fn forward_batch_logits(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        page_table: &[u32],
+        f: &mut dyn FnMut(usize, &[f32]),
+    ) -> Result<(), EngineError> {
+        let out = Out {
+            logits: true,
+            hidden: false,
+        };
+        for (i, &tok) in tokens.iter().enumerate() {
+            self.forward(tok, pos0 + i, page_table, out)?;
+            f(pos0 + i, self.logits());
+        }
+        Ok(())
+    }
     /// Whether `forward_batch_collect_hiddens` returns every row (the default implementation returns none).
     fn collects_hiddens(&self) -> bool {
         false

@@ -114,6 +114,8 @@ fn max_verify() -> usize {
         .max(DEFAULT_MAX_VERIFY)
 }
 const SLOW_PREFILL_CHUNK: usize = 16;
+/// Largest logits buffer of `forward_batch_logits` (64 rows of a 262144-token vocabulary).
+const BATCH_LOGITS_BYTES: usize = 64 << 20;
 
 fn env_usize(name: &str) -> Option<usize> {
     std::env::var(name).ok()?.parse().ok()
@@ -515,6 +517,8 @@ pub struct VkExec {
     hidden_buf2: Buffer,
     logits_buf2: Buffer,
     multi_logits_buf: Option<(usize, Buffer)>,
+    /// Rows and buffer of `forward_batch_logits`, made on its first use.
+    batch_logits_buf: Option<(usize, Buffer)>,
     argmax_buf: Buffer,
     hdmd_block_size: u32,
     hdmd_signs: HashMap<u32, Arc<Buffer>>,
@@ -618,6 +622,40 @@ impl Executor for VkExec {
                 hidden: is_last_chunk && out.hidden,
             };
             self.forward_batch_chunk(chunk, pos0 + offset, chunk_out, None)?;
+            offset += chunk.len();
+        }
+        Ok(())
+    }
+
+    fn forward_batch_logits(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        page_table: &[u32],
+        f: &mut dyn FnMut(usize, &[f32]),
+    ) -> Result<(), EngineError> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        if page_table.len() > self.max_pages {
+            return Err(EngineError::Context("page table exceeds GPU capacity".into()));
+        }
+        self.upload_pt(page_table)?;
+        if self.batch_logits_buf.is_none() {
+            let row = self.cfg.n_vocab * 4;
+            let rows = (BATCH_LOGITS_BYTES / row).clamp(1, self.prefill_max);
+            let buf = self
+                .ctx
+                .create_device_buffer((rows * row) as u64)
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+            self.batch_logits_buf = Some((rows, buf));
+        }
+        let mut host = Vec::new();
+        let mut offset = 0;
+        while offset < tokens.len() {
+            let rows = self.pacer.rows(self.prefill_chunk.clamp(1, self.prefill_max), pos0 + offset);
+            let chunk = &tokens[offset..(offset + rows).min(tokens.len())];
+            self.batch_logits_chunk(chunk, pos0 + offset, &mut host, f)?;
             offset += chunk.len();
         }
         Ok(())
@@ -2000,6 +2038,43 @@ impl VkExec {
                 .map_err(|e| EngineError::Backend(e.to_string()))?;
         }
         self.collect_taps(chunk.len())?;
+        Ok(())
+    }
+
+    /// One chunk of `forward_batch_logits`: all layers at once, then the LM head for as many rows at a time as
+    /// `batch_logits_buf` holds.
+    fn batch_logits_chunk(
+        &mut self,
+        chunk: &[u32],
+        pos0: usize,
+        host: &mut Vec<f32>,
+        f: &mut dyn FnMut(usize, &[f32]),
+    ) -> Result<(), EngineError> {
+        let be = |e: ocak_vk::VkError| EngineError::Backend(e.to_string());
+        let l0 = self.submit_layers(chunk, pos0, 0)?;
+        let (ne, nv) = (self.cfg.n_embd, self.cfg.n_vocab);
+        let (cap, buf) = self.batch_logits_buf.as_ref().expect("made by forward_batch_logits");
+        host.resize(chunk.len().min(*cap) * nv, 0.0);
+        for first in (0..chunk.len()).step_by(*cap) {
+            let n = (chunk.len() - first).min(*cap);
+            let mut rec = self.ctx.try_begin().map_err(be)?;
+            rec.set_defer_barriers(true);
+            if first == 0 {
+                rec.set_attn_softcap(self.cfg.attn_softcap);
+                rec.set_attn_vis_end(self.image_vis_end);
+                rec.set_attn_split(chunk.len() == 1 && self.cfg.spec().batched_decode);
+                self.record_batch_layers(&mut rec, chunk, pos0, false, l0..self.layers.len(), LastFfn::All)?;
+                let rows = chunk.len() as u32;
+                rec.rms_norm_batch(&self.x, 0, &self.out_norm, 0, &self.xn, 0, ne as u32, self.cfg.eps, rows);
+                rec.barrier();
+            }
+            self.record_lm_head(&mut rec, &self.xn, (first * ne) as u64, buf, n as u32, true);
+            let out = &mut host[..n * nv];
+            rec.finish_and_read(&mut [(buf, 0, bytemuck::cast_slice_mut(out))]).map_err(be)?;
+            for (t, row) in out.chunks_exact(nv).enumerate() {
+                f(pos0 + first + t, row);
+            }
+        }
         Ok(())
     }
 

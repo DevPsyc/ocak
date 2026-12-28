@@ -1507,3 +1507,95 @@ fn n_cpu_moe_derivation_report() {
         }
     }
 }
+
+/// `eval_all_logits` (whole chunks at once) against the normal prefill, which runs the same kernels, and against
+/// `eval_at_depths` (one token at a time), whose other kernels round differently: single logits can be a few units
+/// apart there where the model is certain of the next token, so that part checks the top token and the mean NLL.
+#[cfg(feature = "vulkan")]
+fn all_logits_match_single_steps(model: &str) {
+    let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use super::{BackendKind, EngineOptions, NativeEngine};
+    if !std::path::Path::new(model).exists() {
+        eprintln!("skipping: {model} not found");
+        return;
+    }
+    let opts = EngineOptions {
+        backend: BackendKind::Vulkan,
+        max_ctx: 2048,
+        kv_pages: 256,
+    };
+    let mut eng = NativeEngine::load_with_draft(model, opts, crate::DraftChoice::Off).unwrap();
+    let text = "The library opened in 1931, when the town still had two mills and a ferry. Its first keeper, a retired \
+                sailor, sorted the books by the colour of their spines. Kütüphane bugün hâlâ açık; öğrenciler sınavlardan \
+                önce burada çalışır. for i in range(10): print(i * i) # squares\n"
+        .repeat(12);
+    let tokens = eng.tokenizer.encode(&text, true, false);
+    assert!(tokens.len() > 700, "{} tokens do not reach past the sliding window", tokens.len());
+    let top = |l: &[f32]| (0..l.len()).max_by(|&a, &b| l[a].total_cmp(&l[b])).unwrap();
+    let nll = |l: &[f32], t: u32| {
+        let max = l.iter().fold(f32::MIN, |a, &b| a.max(b)) as f64;
+        let sum: f64 = l.iter().map(|&v| (v as f64 - max).exp()).sum();
+        max + sum.ln() - l[t as usize] as f64
+    };
+    let mut want: Vec<Vec<f32>> = Vec::new();
+    let t0 = std::time::Instant::now();
+    eng.eval_at_depths(&tokens, &[0], tokens.len(), &mut |_, l| want.push(l.to_vec()))
+        .unwrap();
+    let single = t0.elapsed();
+    let n = want.len();
+    assert_eq!(n, tokens.len() - 1);
+    let t0 = std::time::Instant::now();
+    eng.eval_all_logits(&tokens, 0, &mut |_, _| {}).unwrap();
+    let batched = t0.elapsed();
+    eprintln!("{} tokens: one at a time {single:.2?}, batched {batched:.2?}", tokens.len());
+    // 513: a last chunk of one row.
+    for len in [300, 513, 700] {
+        let prefill = eng.eval_logits(&tokens[..len]).unwrap();
+        let mut last = Vec::new();
+        eng.eval_all_logits(&tokens[..len], 0, &mut |_, l| last = l.to_vec()).unwrap();
+        let diff = prefill.iter().zip(&last).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        eprintln!("{len} tokens: max logit diff to the prefill {diff}");
+        assert!(diff < 1e-2);
+    }
+    eng.eval_all_logits(&tokens[..20], 20, &mut |_, _| panic!("nothing to score"))
+        .unwrap();
+    eng.eval_all_logits(&[], 0, &mut |_, _| panic!("nothing to score")).unwrap();
+    // From the start, and after a prefix that ends inside a page and a chunk.
+    for from in [0, 333] {
+        let mut next = from;
+        let (mut same_top, mut max_diff, mut worst_nll, mut a_sum, mut b_sum) = (0, 0f32, 0f64, 0f64, 0f64);
+        eng.eval_all_logits(&tokens, from, &mut |pos, l| {
+            assert_eq!(pos, next);
+            next += 1;
+            let Some(w) = want.get(pos) else { return };
+            same_top += usize::from(top(w) == top(l));
+            max_diff = w.iter().zip(l).fold(max_diff, |m, (a, b)| m.max((a - b).abs()));
+            let (a, b) = (nll(w, tokens[pos + 1]), nll(l, tokens[pos + 1]));
+            worst_nll = worst_nll.max((a - b).abs());
+            (a_sum, b_sum) = (a_sum + a, b_sum + b);
+        })
+        .unwrap();
+        assert_eq!(next, tokens.len());
+        let rows = n - from;
+        let mean_diff = (a_sum - b_sum).abs() / rows as f64;
+        eprintln!("from {from}: top-1 {same_top}/{rows}, max logit diff {max_diff}, max NLL diff {worst_nll}, mean NLL diff {mean_diff}");
+        assert!(same_top * 100 >= rows * 98);
+        assert!(mean_diff < 1e-2);
+    }
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn all_logits_match_single_steps_gemma4() {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let model = std::env::var("OCAK_TEST_GEMMA4_MODEL").unwrap_or_else(|_| format!("{home}/models/gemma-4-E4B-it-Q4_K_M.gguf"));
+    all_logits_match_single_steps(&model);
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn all_logits_match_single_steps_deltanet() {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let model = std::env::var("OCAK_TEST_SCORE_MODEL").unwrap_or_else(|_| format!("{home}/models/Qwen3.5-4B-Q4_K_M.gguf"));
+    all_logits_match_single_steps(&model);
+}

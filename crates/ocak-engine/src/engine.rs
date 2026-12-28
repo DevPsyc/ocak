@@ -1067,6 +1067,28 @@ impl NativeEngine {
         })
     }
 
+    /// Evaluates `tokens` from scratch and calls `f(pos, logits)` for every `pos` in `emit_from..tokens.len()`: the
+    /// prediction for `tokens[pos + 1]`. The tokens before `emit_from` run without the LM head. At prefill speed on the
+    /// dense, hybrid and MoE models of `VkExec`; elsewhere one token at a time.
+    pub fn eval_all_logits(&mut self, tokens: &[u32], emit_from: usize, f: &mut dyn FnMut(usize, &[f32])) -> Result<(), EngineError> {
+        let (context, scored) = tokens.split_at(emit_from.min(tokens.len()));
+        self.scratch_eval(|e| {
+            e.exec.reset_recurrent()?;
+            let _ = e.exec.set_rope_delta(0);
+            let pages = e.alloc_pages(tokens.len().div_ceil(PAGE_TOKENS))?;
+            let out = Out {
+                logits: false,
+                hidden: false,
+            };
+            let r = e
+                .exec
+                .forward_batch(context, 0, &pages, out)
+                .and_then(|()| e.exec.forward_batch_logits(scored, context.len(), &pages, f));
+            e.pager.release(&pages);
+            r
+        })
+    }
+
     /// L2-normalized embedding of `text`, plus the number of tokens it ran: the last token's hidden state for models
     /// made for that (`pooling_type` 3, such as Qwen3-Embedding), else the mean over all tokens.
     pub fn embed_text(&mut self, text: &str) -> Result<(Vec<f32>, usize), EngineError> {
